@@ -1,8 +1,9 @@
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use cuagear_core::model::{AudioEndpoint, BatteryDevice, PowerState};
 use cuagear_core::tray_summary::BatteryTier;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_SIZE_U, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
@@ -20,7 +21,7 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MonitorFromPoint, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -28,15 +29,15 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetCursorPos, GetWindowLongPtrW, IsWindowVisible, LoadCursorW, IDC_ARROW, RegisterClassW,
+    GetCursorPos, GetWindowLongPtrW, IDC_ARROW, IsWindowVisible, LoadCursorW, RegisterClassW,
     SW_HIDE, SW_SHOW, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
     WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
-use crate::state::{AppController, AppSnapshot, WorkerCmd};
 use super::{is_dark_mode, wide};
+use crate::state::{AppController, AppSnapshot, WorkerCmd};
 
 const POPUP_CLASS: &str = "CuagearPopupWnd";
 pub const POPUP_WIDTH_DIP: f32 = 344.0;
@@ -69,6 +70,7 @@ pub struct HitRegion {
 pub struct DeviceRowLayout {
     pub y: f32,
     pub device: BatteryDevice,
+    pub has_disconnect_btn: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +83,21 @@ pub struct Layout {
 
 fn contains_ci(haystack: &str, needle: &str) -> bool {
     !needle.is_empty() && haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
+pub fn compute_popup_origin(anchor: Option<RECT>, wa: RECT, w: i32, h: i32) -> (i32, i32) {
+    match anchor {
+        Some(r) => {
+            let cx = (r.left + r.right) / 2;
+            let x = (cx - w / 2).clamp(wa.left + 8, (wa.right - w - 8).max(wa.left + 8));
+            let y = (r.top - h - 10).clamp(wa.top + 8, (wa.bottom - h - 8).max(wa.top + 8));
+            (x, y)
+        }
+        None => (
+            (wa.right - w - 12).max(wa.left + 8),
+            (wa.bottom - h - 12).max(wa.top + 8),
+        ),
+    }
 }
 
 pub fn compute_layout(snapshot: &AppSnapshot, width: f32) -> Layout {
@@ -108,20 +125,44 @@ pub fn compute_layout(snapshot: &AppSnapshot, width: f32) -> Layout {
 
     let mut y = 50.0f32;
 
-    // Devices section
+    // Devices section — gắn nút "Ngắt" trực tiếp trên cùng hàng với thiết bị Bluetooth đang kết nối.
+    let mut attached_bt_ids = Vec::new();
     for dev in &snapshot.devices {
         if dev.power == PowerState::Disconnected {
             continue;
         }
+        let bt_match = if dev.is_bluetooth {
+            snapshot
+                .bt_devices
+                .iter()
+                .find(|b| b.connected && b.id == dev.id)
+        } else {
+            None
+        };
+        let has_disconnect_btn = bt_match.is_some();
         device_rows.push(DeviceRowLayout {
             y,
             device: dev.clone(),
+            has_disconnect_btn,
         });
+        if let Some(bt) = bt_match {
+            attached_bt_ids.push(bt.id.clone());
+            hits.push(HitRegion {
+                rect: (width - pad - 48.0, y - 1.0, width - pad, y + 19.0),
+                action: PopupAction::ToggleBtDevice {
+                    address: bt.address,
+                    name: bt.name.clone(),
+                    connect: false,
+                },
+                label: "Ngắt".into(),
+                active: false,
+            });
+        }
         y += 38.0;
 
         if let Some(ref dpi) = dev.dpi {
             let mut x = pad + 40.0;
-            for &preset in &dpi.presets {
+            for &preset in dpi.presets.iter().take(4) {
                 let chip_w = 54.0;
                 hits.push(HitRegion {
                     rect: (x, y - 2.0, x + chip_w, y + 20.0),
@@ -135,29 +176,46 @@ pub fn compute_layout(snapshot: &AppSnapshot, width: f32) -> Layout {
         }
     }
 
-    // Connected BT devices (with Disconnect pill)
-    for bt in snapshot.bt_devices.iter().filter(|b| b.connected) {
+    // Nếu có thiết bị BT đang kết nối nhưng chưa nằm trong snapshot.devices (vd. test unit chỉ truyền bt_devices)
+    for bt in snapshot
+        .bt_devices
+        .iter()
+        .filter(|b| b.connected && !attached_bt_ids.contains(&b.id))
+    {
+        device_rows.push(DeviceRowLayout {
+            y,
+            device: BatteryDevice {
+                id: bt.id.clone(),
+                name: bt.name.clone(),
+                kind: cuagear_core::model::DeviceKind::Audio,
+                percent: bt.battery_pct,
+                power: PowerState::Discharging,
+                dpi: None,
+                is_bluetooth: true,
+            },
+            has_disconnect_btn: true,
+        });
         hits.push(HitRegion {
-            rect: (width - pad - 62.0, y, width - pad, y + 22.0),
+            rect: (width - pad - 48.0, y - 1.0, width - pad, y + 19.0),
             action: PopupAction::ToggleBtDevice {
                 address: bt.address,
                 name: bt.name.clone(),
                 connect: false,
             },
             label: "Ngắt".into(),
-            active: true,
+            active: false,
         });
-        y += 26.0;
+        y += 38.0;
     }
 
-    if snapshot.devices.is_empty() && !snapshot.bt_devices.iter().any(|b| b.connected) {
+    if device_rows.is_empty() {
         y += 26.0;
     }
 
     let audio_divider_y = y + 4.0;
     y += 14.0;
 
-    // Audio outputs: filter hidden_audio, sort preferred + default first
+    // Audio outputs: lọc hidden_audio, đưa preferred & default lên đầu, giới hạn số dòng để không bao giờ cắt mất hàng Mic/HFP dưới cùng.
     let mut outputs: Vec<AudioEndpoint> = snapshot
         .audio_endpoints
         .iter()
@@ -180,9 +238,12 @@ pub fn compute_layout(snapshot: &AppSnapshot, width: f32) -> Layout {
             .unwrap_or(99);
         (!e.is_default, pref_idx, e.name.clone())
     });
-    outputs.truncate(4);
 
-    // Output section header
+    // Dành sẵn 20 DIP tiêu đề Audio + 44 DIP hàng Mic/HFP + padding dưới cùng.
+    let footer_reserve = 20.0 + 44.0;
+    let max_output_rows = (((MAX_HEIGHT_DIP - (y + footer_reserve)) / 30.0).floor() as usize).clamp(1, 4);
+    outputs.truncate(max_output_rows);
+
     y += 20.0;
     for ep in &outputs {
         hits.push(HitRegion {
@@ -194,7 +255,7 @@ pub fn compute_layout(snapshot: &AppSnapshot, width: f32) -> Layout {
         y += 30.0;
     }
 
-    // Mic & HFP Guard row
+    // Mic & HFP Guard row — luôn nằm gọn bên trong MAX_HEIGHT_DIP.
     let inputs: Vec<AudioEndpoint> = snapshot
         .audio_endpoints
         .iter()
@@ -454,7 +515,14 @@ impl PopupInner {
                              align| {
                 let _ = fmt.SetTextAlignment(align);
                 let w: Vec<u16> = text.encode_utf16().collect();
-                rt.DrawText(&w, fmt, &rect, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, Default::default());
+                rt.DrawText(
+                    &w,
+                    fmt,
+                    &rect,
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    Default::default(),
+                );
             };
 
             // Title
@@ -499,13 +567,18 @@ impl PopupInner {
                 let d = &row.device;
                 let sleeping = d.power == PowerState::Sleep;
                 let name_brush = if sleeping { &br_muted } else { &br_text };
+                let right_edge = if row.has_disconnect_btn {
+                    POPUP_WIDTH_DIP - 68.0
+                } else {
+                    POPUP_WIDTH_DIP - 14.0
+                };
                 draw_text(
                     &d.name,
                     &self.fmt_body,
                     D2D_RECT_F {
                         left: 14.0,
                         top: row.y,
-                        right: POPUP_WIDTH_DIP - 96.0,
+                        right: right_edge - 62.0,
                         bottom: row.y + 18.0,
                     },
                     name_brush,
@@ -523,9 +596,9 @@ impl PopupInner {
                     &pct_label,
                     &self.fmt_body,
                     D2D_RECT_F {
-                        left: POPUP_WIDTH_DIP - 104.0,
+                        left: right_edge - 76.0,
                         top: row.y,
-                        right: POPUP_WIDTH_DIP - 14.0,
+                        right: right_edge,
                         bottom: row.y + 18.0,
                     },
                     name_brush,
@@ -639,7 +712,6 @@ impl PopupInner {
                 let is_output_row = matches!(hit.action, PopupAction::SetAudioOutput(_));
                 let is_mic_row = matches!(hit.action, PopupAction::SetAudioInput(_));
                 let text_brush = if hit.active {
-                    // White on blue accent
                     rt.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None)
                         .unwrap_or_else(|_| br_text.clone())
                 } else {
@@ -686,7 +758,9 @@ impl PopupInner {
 
     fn dispatch(&self, action: &PopupAction) {
         let cmd = match action {
-            PopupAction::ToggleBtRadio => WorkerCmd::SetBtRadio(!self.controller.snapshot().bt_enabled),
+            PopupAction::ToggleBtRadio => {
+                WorkerCmd::SetBtRadio(!self.controller.snapshot().bt_enabled)
+            }
             PopupAction::Refresh => WorkerCmd::RefreshNow,
             PopupAction::SetG703Dpi(d) => WorkerCmd::SetG703Dpi(*d),
             PopupAction::ToggleBtDevice {
@@ -708,14 +782,15 @@ impl PopupInner {
 
 pub struct PopupWindow {
     hwnd: HWND,
-    inner: Box<PopupInner>,
+    inner: Box<RefCell<PopupInner>>,
+    last_anchor: Option<RECT>,
 }
 
 impl PopupWindow {
     pub fn create(controller: Arc<AppController>) -> Result<Self, String> {
-        let mut inner = Box::new(PopupInner::new(controller)?);
+        let inner = Box::new(RefCell::new(PopupInner::new(controller)?));
         let cls = wide(POPUP_CLASS);
-        // SAFETY: Đăng ký class cửa sổ popup Win32 và tạo cửa sổ ẩn ban đầu.
+        // SAFETY: Đăng ký class popup Win32, lưu *const RefCell vào GWLP_USERDATA tránh aliasing UB.
         let hwnd = unsafe {
             let hinst = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW lỗi: {e}"))?;
             let wc = WNDCLASSW {
@@ -757,11 +832,14 @@ impl PopupWindow {
                 std::ptr::from_ref(&dark_val).cast(),
                 size_of_val(&dark_val) as u32,
             );
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *inner as *mut PopupInner) as isize);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, std::ptr::from_ref(&*inner) as isize);
             hwnd
         };
-        let _ = COLORREF(0);
-        Ok(Self { hwnd, inner })
+        Ok(Self {
+            hwnd,
+            inner,
+            last_anchor: None,
+        })
     }
 
     pub fn toggle(&mut self, anchor: Option<RECT>) {
@@ -769,28 +847,30 @@ impl PopupWindow {
         if unsafe { IsWindowVisible(self.hwnd).as_bool() } {
             self.hide();
         } else {
-            self.inner.controller.send(WorkerCmd::RefreshNow);
-            self.position_and_show(anchor);
+            self.show(anchor);
         }
     }
 
     pub fn show(&mut self, anchor: Option<RECT>) {
-        self.inner.controller.send(WorkerCmd::RefreshNow);
+        self.last_anchor = anchor;
+        if let Ok(inner) = self.inner.try_borrow() {
+            inner.controller.send(WorkerCmd::RefreshNow);
+        }
         self.position_and_show(anchor);
     }
 
     pub fn hide(&mut self) {
-        // SAFETY: Ẩn cửa sổ popup hợp lệ.
+        // SAFETY: Ẩn cửa sổ popup hợp lệ (không giữ borrow nào).
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
     }
 
     pub fn refresh(&mut self) {
-        // SAFETY: Chỉ vẽ lại khi popup đang hiện.
-        unsafe {
-            if IsWindowVisible(self.hwnd).as_bool() {
-                self.resize_for_content(None);
+        // SAFETY: Chỉ vẽ lại khi popup đang hiện; tái sử dụng `last_anchor` để popup không bị nhảy vị trí.
+        if unsafe { IsWindowVisible(self.hwnd).as_bool() } {
+            self.resize_for_content(self.last_anchor);
+            unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
         }
@@ -807,14 +887,19 @@ impl PopupWindow {
     }
 
     fn resize_for_content(&mut self, anchor: Option<RECT>) {
-        let snap = self.inner.controller.snapshot();
-        self.inner.layout = compute_layout(&snap, POPUP_WIDTH_DIP);
+        let height = if let Ok(mut inner) = self.inner.try_borrow_mut() {
+            let snap = inner.controller.snapshot();
+            inner.layout = compute_layout(&snap, POPUP_WIDTH_DIP);
+            inner.layout.height
+        } else {
+            return;
+        };
         // SAFETY: Tính tọa độ neo phía trên khay hệ thống, kẹp gọn trong vùng work area màn hình.
         unsafe {
             let dpi = GetDpiForWindow(self.hwnd).max(96) as f32;
             let scale = dpi / 96.0;
             let w = (POPUP_WIDTH_DIP * scale).round() as i32;
-            let h = (self.inner.layout.height * scale).round() as i32;
+            let h = (height * scale).round() as i32;
 
             let pt = match anchor {
                 Some(r) => POINT {
@@ -832,17 +917,11 @@ impl PopupWindow {
                 cbSize: size_of::<MONITORINFO>() as u32,
                 ..Default::default()
             };
-            let mut x = pt.x - w / 2;
-            let mut y = pt.y - h - 10;
-            if windows::Win32::Graphics::Gdi::GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                let wa = mi.rcWork;
-                x = x.clamp(wa.left + 8, wa.right - w - 8);
-                y = y.clamp(wa.top + 8, wa.bottom - h - 8);
-                if anchor.is_none() {
-                    x = wa.right - w - 12;
-                    y = wa.bottom - h - 12;
-                }
-            }
+            let (x, y) = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                compute_popup_origin(anchor, mi.rcWork, w, h)
+            } else {
+                (pt.x - w / 2, pt.y - h - 10)
+            };
             let _ = SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER);
         }
     }
@@ -864,20 +943,22 @@ unsafe extern "system" fn popup_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // SAFETY: Con trỏ PopupInner được gán trong PopupWindow::create và xóa trước DestroyWindow.
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut PopupInner;
+    // SAFETY: Con trỏ RefCell<PopupInner> được gán trong PopupWindow::create và xóa trước DestroyWindow.
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<PopupInner>;
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    let inner = unsafe { &mut *ptr };
+    let cell = unsafe { &*ptr };
 
     match msg {
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
-            // SAFETY: BeginPaint/EndPaint đúng chuẩn Win32.
+            // SAFETY: BeginPaint/EndPaint đúng chuẩn Win32; dùng try_borrow_mut tránh aliasing UB.
             unsafe {
                 let _ = BeginPaint(hwnd, &mut ps);
-                inner.paint(hwnd);
+                if let Ok(mut inner) = cell.try_borrow_mut() {
+                    inner.paint(hwnd);
+                }
                 let _ = EndPaint(hwnd, &ps);
             }
             LRESULT(0)
@@ -887,10 +968,17 @@ unsafe extern "system" fn popup_wnd_proc(
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             // SAFETY: Lấy DPI cửa sổ để đổi sang DIP.
             let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
-            let next = inner.hit_test(x / scale, y / scale);
-            if next != inner.hover_idx {
-                inner.hover_idx = next;
-                // SAFETY: Yêu cầu vẽ lại hover state.
+            let changed = cell.try_borrow_mut().ok().is_some_and(|mut inner| {
+                let next = inner.hit_test(x / scale, y / scale);
+                if next != inner.hover_idx {
+                    inner.hover_idx = next;
+                    true
+                } else {
+                    false
+                }
+            });
+            if changed {
+                // SAFETY: Yêu cầu vẽ lại hover state sau khi đã nhả borrow.
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
@@ -902,7 +990,9 @@ unsafe extern "system" fn popup_wnd_proc(
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             // SAFETY: Đổi tọa độ pixel sang DIP.
             let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
-            if let Some(idx) = inner.hit_test(x / scale, y / scale) {
+            if let Ok(inner) = cell.try_borrow()
+                && let Some(idx) = inner.hit_test(x / scale, y / scale)
+            {
                 let action = inner.layout.hits[idx].action.clone();
                 inner.dispatch(&action);
             }
@@ -910,7 +1000,7 @@ unsafe extern "system" fn popup_wnd_proc(
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                // SAFETY: Click ra ngoài tự ẩn popup.
+                // SAFETY: Click ra ngoài tự ẩn popup (không giữ borrow nào).
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
@@ -919,7 +1009,7 @@ unsafe extern "system" fn popup_wnd_proc(
         }
         WM_KEYDOWN => {
             if wparam.0 as u16 == VK_ESCAPE.0 {
-                // SAFETY: Nhấn Esc tự ẩn popup.
+                // SAFETY: Nhấn Esc tự ẩn popup (không giữ borrow nào).
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
@@ -1068,5 +1158,128 @@ mod tests {
             })
             .collect();
         assert_eq!(bt_hits, vec![0x112233445566]);
+    }
+
+    #[test]
+    fn bt_disconnect_pill_is_inline_and_mic_hfp_row_never_clipped() {
+        let snap = AppSnapshot {
+            devices: vec![
+                BatteryDevice {
+                    id: "g703".into(),
+                    name: "G703 LIGHTSPEED".into(),
+                    kind: DeviceKind::Mouse,
+                    percent: Some(84),
+                    power: PowerState::Charging,
+                    dpi: Some(DpiState {
+                        current: 1600,
+                        presets: vec![800, 1600, 3200],
+                    }),
+                    is_bluetooth: false,
+                },
+                BatteryDevice {
+                    id: "monsgeek-m1w".into(),
+                    name: "MonsGeek M1W".into(),
+                    kind: DeviceKind::Keyboard,
+                    percent: Some(62),
+                    power: PowerState::Discharging,
+                    dpi: None,
+                    is_bluetooth: false,
+                },
+                BatteryDevice {
+                    id: "bt-1".into(),
+                    name: "AirPods 3".into(),
+                    kind: DeviceKind::Audio,
+                    percent: Some(80),
+                    power: PowerState::Discharging,
+                    dpi: None,
+                    is_bluetooth: true,
+                },
+                BatteryDevice {
+                    id: "bt-2".into(),
+                    name: "Sony WH".into(),
+                    kind: DeviceKind::Audio,
+                    percent: Some(50),
+                    power: PowerState::Discharging,
+                    dpi: None,
+                    is_bluetooth: true,
+                },
+            ],
+            bt_devices: vec![
+                BluetoothDevice {
+                    id: "bt-1".into(),
+                    name: "AirPods 3".into(),
+                    address: 0x11,
+                    connected: true,
+                    battery_pct: Some(80),
+                },
+                BluetoothDevice {
+                    id: "bt-2".into(),
+                    name: "Sony WH".into(),
+                    address: 0x22,
+                    connected: true,
+                    battery_pct: Some(50),
+                },
+            ],
+            audio_endpoints: (0..4)
+                .map(|i| AudioEndpoint {
+                    id: format!("out-{i}"),
+                    name: format!("Speaker {i}"),
+                    is_input: false,
+                    is_default: i == 0,
+                    is_default_comm: i == 0,
+                    is_hands_free: false,
+                    is_bluetooth: false,
+                })
+                .chain(std::iter::once(AudioEndpoint {
+                    id: "mic".into(),
+                    name: "Microphone (LCS USB Audio)".into(),
+                    is_input: true,
+                    is_default: true,
+                    is_default_comm: true,
+                    is_hands_free: false,
+                    is_bluetooth: false,
+                }))
+                .collect(),
+            ..Default::default()
+        };
+        let layout = compute_layout(&snap, POPUP_WIDTH_DIP);
+        assert!(layout.height <= MAX_HEIGHT_DIP);
+        let hfp = layout
+            .hits
+            .iter()
+            .find(|h| matches!(h.action, PopupAction::ToggleHfpGuard))
+            .unwrap();
+        assert!(hfp.rect.3 <= layout.height);
+
+        let bt1_row = layout
+            .device_rows
+            .iter()
+            .find(|r| r.device.id == "bt-1")
+            .unwrap();
+        let bt1_btn = layout
+            .hits
+            .iter()
+            .find(|h| matches!(h.action, PopupAction::ToggleBtDevice { address: 0x11, .. }))
+            .unwrap();
+        assert!((bt1_btn.rect.1 - bt1_row.y).abs() <= 4.0);
+    }
+
+    #[test]
+    fn compute_popup_origin_keeps_anchor_when_present() {
+        let wa = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let anchor = RECT {
+            left: 1200,
+            top: 1040,
+            right: 1232,
+            bottom: 1080,
+        };
+        let (x, y) = compute_popup_origin(Some(anchor), wa, 344, 300);
+        assert_eq!(x, 1216 - 172);
+        assert_eq!(y, 1040 - 300 - 10);
     }
 }

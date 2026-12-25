@@ -8,8 +8,9 @@ use windows::Win32::Devices::Bluetooth::{
     BluetoothFindNextDevice, BluetoothSetServiceState,
 };
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_DevNode_PropertyW, CM_Get_Device_ID_List_SizeW,
-    CM_Get_Device_ID_ListW, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_SUCCESS,
+    CM_GETIDLIST_FILTER_ENUMERATOR, CM_GETIDLIST_FILTER_PRESENT, CM_Get_DevNode_PropertyW,
+    CM_Get_Device_ID_List_SizeW, CM_Get_Device_ID_ListW, CM_LOCATE_DEVNODE_NORMAL,
+    CM_Locate_DevNodeW, CR_SUCCESS,
 };
 use windows::Win32::Devices::Properties::DEVPROP_TYPE_BYTE;
 use windows::Win32::Foundation::DEVPROPKEY;
@@ -178,39 +179,27 @@ fn read_pnp_bt_batteries() -> Vec<(String, u8)> {
     let mut result = Vec::new();
     let mut len = 0u32;
     let filter = wide("BTHENUM");
-    // SAFETY: Truy vấn độ dài danh sách Device ID của enumerator BTHENUM.
-    let cr = unsafe {
-        CM_Get_Device_ID_List_SizeW(
-            &mut len,
-            PCWSTR(filter.as_ptr()),
-            CM_GET_DEVICE_INTERFACE_LIST_PRESENT.0,
-        )
-    };
+    let flags = CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT;
+    // SAFETY: Truy vấn độ dài danh sách Device ID đang hiện diện của enumerator BTHENUM.
+    let cr = unsafe { CM_Get_Device_ID_List_SizeW(&mut len, PCWSTR(filter.as_ptr()), flags) };
     if cr != CR_SUCCESS || len <= 1 {
         return result;
     }
 
     let mut buf = vec![0u16; len as usize];
     // SAFETY: Bộ đệm có đúng len phần tử u16.
-    let cr = unsafe {
-        CM_Get_Device_ID_ListW(
-            PCWSTR(filter.as_ptr()),
-            &mut buf,
-            CM_GET_DEVICE_INTERFACE_LIST_PRESENT.0,
-        )
-    };
+    let cr = unsafe { CM_Get_Device_ID_ListW(PCWSTR(filter.as_ptr()), &mut buf, flags) };
     if cr != CR_SUCCESS {
         return result;
     }
 
     let mut start = 0usize;
     while start < buf.len() && buf[start] != 0 {
-        let end = buf[start..]
-            .iter()
-            .position(|&c| c == 0)
-            .map(|p| start + p)
-            .unwrap_or(buf.len());
-        let id_slice = &buf[start..=end.min(buf.len() - 1)];
+        let Some(rel_end) = buf[start..].iter().position(|&c| c == 0) else {
+            break;
+        };
+        let end = start + rel_end;
+        let id_slice = &buf[start..=end];
         let id_str = String::from_utf16_lossy(&buf[start..end]).to_uppercase();
 
         let mut devinst = 0u32;

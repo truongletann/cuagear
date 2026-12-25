@@ -6,15 +6,19 @@ mod state;
 mod update;
 mod win;
 
-use std::sync::Arc;
+use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
 
 use cli::Command;
-use state::{AppController, WM_APP_ALERT, WM_APP_REFRESH, WM_APP_SHOW_POPUP, WorkerCmd};
+use state::{
+    AppController, WM_APP_ALERT, WM_APP_REFRESH, WM_APP_SHOW_POPUP, WM_APP_UPDATE_DONE, WorkerCmd,
+};
 use win::osd::{CapsOsd, handle_raw_input_capslock, register_capslock_raw_input};
 use win::popup::PopupWindow;
+use win::setup::UpdateOutcome;
 use win::tray::{
     IDM_AUTOSTART, IDM_EXIT, IDM_HFP_GUARD, IDM_OPEN_CONFIG, IDM_REFRESH, IDM_UPDATE, TrayIcon,
-    WM_TRAY_ICON,
+    WM_TRAY_ICON, show_context_menu_for,
 };
 use win::{ComGuard, SingleInstance, setup, wide};
 use windows::Win32::Devices::HumanInterfaceDevice::HidD_GetHidGuid;
@@ -82,9 +86,12 @@ fn main() {
         }
         Command::Update { check } => {
             attach_parent_console_if_cli();
-            if let Err(e) = setup::run_update(check) {
-                eprintln!("Cập nhật lỗi: {e}");
-                std::process::exit(1);
+            match setup::run_update(check) {
+                Ok(out) => println!("{}", out.summary()),
+                Err(e) => {
+                    eprintln!("Cập nhật lỗi: {e}");
+                    std::process::exit(1);
+                }
             }
         }
         Command::Run { debug } => {
@@ -106,6 +113,7 @@ struct HostState {
     tray: TrayIcon,
     popup: PopupWindow,
     osd: CapsOsd,
+    update_result: Arc<Mutex<Option<Result<UpdateOutcome, String>>>>,
     debug: bool,
 }
 
@@ -113,7 +121,6 @@ fn run_tray_app(debug: bool) -> Result<(), String> {
     let _single = match SingleInstance::acquire()? {
         Some(g) => g,
         None => {
-            // Đã có instance đang chạy — đánh thức mở popup rồi thoát gọn.
             let cls = wide(MAIN_CLASS);
             // SAFETY: Tìm cửa sổ ẩn của instance hiện tại và gửi WM_APP_SHOW_POPUP.
             unsafe {
@@ -160,15 +167,15 @@ fn run_tray_app(debug: bool) -> Result<(), String> {
     let popup = PopupWindow::create(Arc::clone(&controller))?;
     let osd = CapsOsd::create()?;
 
-    let mut host = Box::new(HostState {
+    let host = Box::new(RefCell::new(HostState {
         controller: Arc::clone(&controller),
         tray,
         popup,
         osd,
+        update_result: Arc::new(Mutex::new(None)),
         debug,
-    });
+    }));
 
-    // Đăng ký WM_DEVICECHANGE cho HID hotplug & WM_INPUT cho CapsLock OSD
     let mut filter = DEV_BROADCAST_DEVICEINTERFACE_W {
         dbcc_size: size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
         dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE.0,
@@ -176,9 +183,9 @@ fn run_tray_app(debug: bool) -> Result<(), String> {
         dbcc_classguid: unsafe { HidD_GetHidGuid() },
         ..Default::default()
     };
-    // SAFETY: Gán GWLP_USERDATA, đăng ký device notification & Raw Input trên host hwnd.
+    // SAFETY: Lưu *const RefCell<HostState> vào GWLP_USERDATA để tránh aliasing UB khi re-enter.
     let dev_notify = unsafe {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *host as *mut HostState) as isize);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, std::ptr::from_ref(&*host) as isize);
         register_capslock_raw_input(hwnd);
         RegisterDeviceNotificationW(
             windows::Win32::Foundation::HANDLE(hwnd.0),
@@ -188,7 +195,6 @@ fn run_tray_app(debug: bool) -> Result<(), String> {
         .ok()
     };
 
-    // Vòng lặp thông điệp Win32 chính
     let mut msg = MSG::default();
     // SAFETY: Vòng lặp GetMessageW chuẩn của luồng UI.
     unsafe {
@@ -214,49 +220,89 @@ unsafe extern "system" fn host_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // SAFETY: Con trỏ HostState sống hết vòng lặp GetMessageW và được xóa trước DestroyWindow.
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut HostState;
+    // SAFETY: Con trỏ RefCell<HostState> sống hết vòng lặp GetMessageW và xóa trước DestroyWindow.
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<HostState>;
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    let host = unsafe { &mut *ptr };
+    let cell = unsafe { &*ptr };
 
     match msg {
         WM_TRAY_ICON => {
             let event = (lparam.0 & 0xFFFF) as u32;
             if event == WM_LBUTTONUP {
-                let anchor = host.tray.anchor_rect();
-                host.popup.toggle(anchor);
+                if let Ok(mut host) = cell.try_borrow_mut() {
+                    let anchor = host.tray.anchor_rect();
+                    host.popup.toggle(anchor);
+                }
             } else if event == WM_RBUTTONUP {
-                host.popup.hide();
-                let snap = host.controller.snapshot();
-                host.tray
-                    .show_context_menu(snap.config.hfp_guard, setup::is_autostart_enabled());
+                // Nhả borrow trước TrackPopupMenuEx (modal loop có thể re-enter host_wnd_proc!).
+                let menu_state = cell.try_borrow_mut().ok().map(|mut host| {
+                    host.popup.hide();
+                    let snap = host.controller.snapshot();
+                    (snap.config.hfp_guard, setup::is_autostart_enabled())
+                });
+                if let Some((hfp_guard, autostart)) = menu_state {
+                    show_context_menu_for(hwnd, hfp_guard, autostart);
+                }
             }
             LRESULT(0)
         }
         WM_APP_REFRESH => {
-            let snap = host.controller.snapshot();
-            host.tray.update(&snap.tray);
-            host.popup.refresh();
+            if let Ok(mut host) = cell.try_borrow_mut() {
+                let snap = host.controller.snapshot();
+                host.tray.update(&snap.tray);
+                host.popup.refresh();
+            }
             LRESULT(0)
         }
         WM_APP_ALERT => {
-            for ev in host.controller.take_alerts() {
-                host.tray.show_alert(&ev);
+            if let Ok(host) = cell.try_borrow() {
+                for ev in host.controller.take_alerts() {
+                    host.tray.show_alert(&ev);
+                }
             }
             LRESULT(0)
         }
         WM_APP_SHOW_POPUP => {
-            let anchor = host.tray.anchor_rect();
-            host.popup.show(anchor);
+            if let Ok(mut host) = cell.try_borrow_mut() {
+                let anchor = host.tray.anchor_rect();
+                host.popup.show(anchor);
+            }
+            LRESULT(0)
+        }
+        WM_APP_UPDATE_DONE => {
+            let res = cell
+                .try_borrow()
+                .ok()
+                .and_then(|host| host.update_result.lock().ok().and_then(|mut g| g.take()));
+            if let Some(outcome) = res {
+                let mut should_quit = false;
+                if let Ok(host) = cell.try_borrow() {
+                    match &outcome {
+                        Ok(out) => {
+                            host.tray
+                                .show_info("Cập nhật — cuagear", &out.summary(), false);
+                            should_quit = matches!(out, UpdateOutcome::Updated(_));
+                        }
+                        Err(e) => {
+                            host.tray.show_info("Cập nhật lỗi — cuagear", e, true);
+                        }
+                    }
+                }
+                if should_quit {
+                    // SAFETY: Thoát tiến trình cũ để nhả Mutex cho bản cập nhật mới khởi chạy.
+                    unsafe { PostQuitMessage(0) };
+                }
+            }
             LRESULT(0)
         }
         WM_DEVICECHANGE => {
             let ev = wparam.0 as u32;
-            if ev == DBT_DEVICEARRIVAL
-                || ev == DBT_DEVICEREMOVECOMPLETE
-                || ev == DBT_DEVNODES_CHANGED
+            if matches!(
+                ev,
+                DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE | DBT_DEVNODES_CHANGED
+            ) && let Ok(host) = cell.try_borrow()
             {
                 if host.debug {
                     eprintln!("[hotplug] WM_DEVICECHANGE (0x{ev:04X}) -> RefreshNow");
@@ -267,6 +313,7 @@ unsafe extern "system" fn host_wnd_proc(
         }
         WM_INPUT => {
             if let Some(caps_on) = handle_raw_input_capslock(lparam)
+                && let Ok(host) = cell.try_borrow()
                 && host.controller.snapshot().config.osd_capslock
             {
                 host.osd.show(caps_on);
@@ -276,8 +323,16 @@ unsafe extern "system" fn host_wnd_proc(
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
             match id {
-                IDM_REFRESH => host.controller.send(WorkerCmd::RefreshNow),
-                IDM_HFP_GUARD => host.controller.send(WorkerCmd::ToggleHfpGuard),
+                IDM_REFRESH => {
+                    if let Ok(host) = cell.try_borrow() {
+                        host.controller.send(WorkerCmd::RefreshNow);
+                    }
+                }
+                IDM_HFP_GUARD => {
+                    if let Ok(host) = cell.try_borrow() {
+                        host.controller.send(WorkerCmd::ToggleHfpGuard);
+                    }
+                }
                 IDM_OPEN_CONFIG => {
                     let _ = setup::open_or_create_config();
                 }
@@ -286,9 +341,25 @@ unsafe extern "system" fn host_wnd_proc(
                     let _ = setup::set_autostart(next);
                 }
                 IDM_UPDATE => {
-                    std::thread::spawn(|| {
-                        let _ = setup::run_update(false);
-                    });
+                    if let Ok(host) = cell.try_borrow() {
+                        let slot = Arc::clone(&host.update_result);
+                        let hwnd_raw = hwnd.0 as isize;
+                        std::thread::spawn(move || {
+                            let res = setup::run_update(false);
+                            if let Ok(mut g) = slot.lock() {
+                                *g = Some(res);
+                            }
+                            // SAFETY: Thông báo luồng UI hiển thị kết quả cập nhật.
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(HWND(hwnd_raw as *mut _)),
+                                    WM_APP_UPDATE_DONE,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        });
+                    }
                 }
                 IDM_EXIT => {
                     // SAFETY: Kết thúc vòng lặp thông điệp sạch sẽ.

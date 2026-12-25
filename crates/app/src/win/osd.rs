@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_SIZE_U, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
@@ -21,7 +23,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::{
-    GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
+    GetRawInputData, HRAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RAWKEYBOARD, RID_INPUT,
     RIDEV_INPUTSINK, RIM_TYPEKEYBOARD, RegisterRawInputDevices,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CAPITAL};
@@ -42,10 +44,13 @@ const OSD_H_DIP: f32 = 38.0;
 const TIMER_HIDE_ID: usize = 1;
 const HIDE_DELAY_MS: u32 = 1200;
 
+const HDR_SIZE: usize = size_of::<RAWINPUTHEADER>();
+const MIN_KB_SIZE: usize = HDR_SIZE + size_of::<RAWKEYBOARD>();
+
 pub fn register_capslock_raw_input(hwnd: HWND) {
     let rid = RAWINPUTDEVICE {
-        usUsagePage: 0x01, // Generic Desktop
-        usUsage: 0x06,     // Keyboard
+        usUsagePage: 0x01,
+        usUsage: 0x06,
         dwFlags: RIDEV_INPUTSINK,
         hwndTarget: hwnd,
     };
@@ -55,21 +60,31 @@ pub fn register_capslock_raw_input(hwnd: HWND) {
     }
 }
 
-/// Kiểm tra WM_INPUT có phải sự kiện nhả phím CapsLock không; trả về trạng thái bật/tắt hiện tại.
+/// Kiểm tra buffer RAWINPUT bàn phím có phải sự kiện nhả phím CapsLock không (tránh OOB trên x64 40B).
+pub fn is_capslock_keyup_buffer(buf: &[u8]) -> bool {
+    if buf.len() < MIN_KB_SIZE {
+        return false;
+    }
+    // SAFETY: buf.len() >= size_of::<RAWINPUTHEADER>() + size_of::<RAWKEYBOARD>();
+    // đọc riêng từng struct bằng read_unaligned nên không bao giờ đọc vượt vùng nhớ (40B trên x64).
+    let (hdr, kb) = unsafe {
+        let hdr = std::ptr::read_unaligned(buf.as_ptr().cast::<RAWINPUTHEADER>());
+        let kb = std::ptr::read_unaligned(buf.as_ptr().add(HDR_SIZE).cast::<RAWKEYBOARD>());
+        (hdr, kb)
+    };
+    hdr.dwType == RIM_TYPEKEYBOARD.0
+        && kb.VKey == VK_CAPITAL.0
+        && (kb.Flags as u32 & RI_KEY_BREAK) != 0
+}
+
 pub fn handle_raw_input_capslock(lparam: LPARAM) -> Option<bool> {
     let mut size = 0u32;
     let hraw = HRAWINPUT(lparam.0 as *mut _);
     // SAFETY: Lần gọi 1 lấy kích thước bộ đệm RAWINPUT.
     unsafe {
-        GetRawInputData(
-            hraw,
-            RID_INPUT,
-            None,
-            &mut size,
-            size_of::<RAWINPUTHEADER>() as u32,
-        );
+        GetRawInputData(hraw, RID_INPUT, None, &mut size, HDR_SIZE as u32);
     }
-    if size < size_of::<RAWINPUT>() as u32 || size > 1024 {
+    if (size as usize) < MIN_KB_SIZE || size > 1024 {
         return None;
     }
     let mut buf = vec![0u8; size as usize];
@@ -80,20 +95,13 @@ pub fn handle_raw_input_capslock(lparam: LPARAM) -> Option<bool> {
             RID_INPUT,
             Some(buf.as_mut_ptr().cast()),
             &mut size,
-            size_of::<RAWINPUTHEADER>() as u32,
+            HDR_SIZE as u32,
         )
     };
-    if read == u32::MAX {
+    if read == u32::MAX || (read as usize) < MIN_KB_SIZE {
         return None;
     }
-    // SAFETY: buf có ít nhất size_of::<RAWINPUT>() byte; đọc bản sao unaligned an toàn.
-    let raw: RAWINPUT = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast()) };
-    if raw.header.dwType != RIM_TYPEKEYBOARD.0 {
-        return None;
-    }
-    // SAFETY: dwType == RIM_TYPEKEYBOARD nên trường union `keyboard` hợp lệ.
-    let kb = unsafe { raw.data.keyboard };
-    if kb.VKey != VK_CAPITAL.0 || (kb.Flags as u32 & RI_KEY_BREAK) == 0 {
+    if !is_capslock_keyup_buffer(&buf[..read as usize]) {
         return None;
     }
     // SAFETY: Bit thấp nhất của GetKeyState(VK_CAPITAL) là trạng thái toggle CapsLock.
@@ -245,14 +253,14 @@ impl OsdInner {
 
 pub struct CapsOsd {
     hwnd: HWND,
-    inner: Box<OsdInner>,
+    inner: Box<RefCell<OsdInner>>,
 }
 
 impl CapsOsd {
     pub fn create() -> Result<Self, String> {
-        let mut inner = Box::new(OsdInner::new()?);
+        let inner = Box::new(RefCell::new(OsdInner::new()?));
         let cls = wide(OSD_CLASS);
-        // SAFETY: Tạo cửa sổ OSD click-through, không cướp focus.
+        // SAFETY: Tạo cửa sổ OSD click-through, không cướp focus; lưu *const RefCell vào GWLP_USERDATA.
         let hwnd = unsafe {
             let hinst = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW lỗi: {e}"))?;
             let wc = WNDCLASSW {
@@ -291,15 +299,21 @@ impl CapsOsd {
                 std::ptr::from_ref(&corner).cast(),
                 size_of_val(&corner) as u32,
             );
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *inner as *mut OsdInner) as isize);
+            SetWindowLongPtrW(
+                hwnd,
+                GWLP_USERDATA,
+                std::ptr::from_ref(&*inner) as isize,
+            );
             hwnd
         };
         Ok(Self { hwnd, inner })
     }
 
-    pub fn show(&mut self, caps_on: bool) {
-        self.inner.caps_on = caps_on;
-        // SAFETY: Định vị ở giữa-dưới màn hình hiện hành và hiện không cướp focus.
+    pub fn show(&self, caps_on: bool) {
+        if let Ok(mut guard) = self.inner.try_borrow_mut() {
+            guard.caps_on = caps_on;
+        }
+        // SAFETY: Không giữ borrow RefCell khi gọi ShowWindow/SetWindowPos để tránh aliasing khi re-enter.
         unsafe {
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -315,7 +329,7 @@ impl CapsOsd {
             if GetMonitorInfoW(hmon, &mut mi).as_bool() {
                 let wa = mi.rcWork;
                 let x = wa.left + (wa.right - wa.left - w) / 2;
-                let y = wa.bottom - h - 48;
+                let y = wa.bottom - h - (48.0 * scale).round() as i32;
                 let _ = SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
             }
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -341,26 +355,27 @@ unsafe extern "system" fn osd_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // SAFETY: Con trỏ OsdInner hợp lệ trong suốt vòng đời CapsOsd.
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut OsdInner;
+    // SAFETY: Con trỏ RefCell<OsdInner> hợp lệ trong suốt vòng đời CapsOsd.
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<OsdInner>;
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    let inner = unsafe { &mut *ptr };
     match msg {
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
-            // SAFETY: BeginPaint/EndPaint đúng chuẩn Win32.
+            // SAFETY: BeginPaint/EndPaint đúng chuẩn Win32; dùng try_borrow_mut tránh aliasing UB.
             unsafe {
                 let _ = BeginPaint(hwnd, &mut ps);
-                inner.paint(hwnd);
+                if let Ok(mut inner) = (*ptr).try_borrow_mut() {
+                    inner.paint(hwnd);
+                }
                 let _ = EndPaint(hwnd, &ps);
             }
             LRESULT(0)
         }
         WM_TIMER => {
             if wparam.0 == TIMER_HIDE_ID {
-                // SAFETY: Dừng timer và ẩn OSD sau 1.2 giây.
+                // SAFETY: Dừng timer và ẩn OSD sau 1.2 giây mà không giữ borrow nào.
                 unsafe {
                     let _ = KillTimer(Some(hwnd), TIMER_HIDE_ID);
                     let _ = ShowWindow(hwnd, SW_HIDE);
@@ -369,5 +384,32 @@ unsafe extern "system" fn osd_wnd_proc(
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_40_byte_x64_keyboard_raw_input_without_oob() {
+        let mut buf = vec![0u8; MIN_KB_SIZE];
+        let hdr = RAWINPUTHEADER {
+            dwType: RIM_TYPEKEYBOARD.0,
+            dwSize: MIN_KB_SIZE as u32,
+            ..Default::default()
+        };
+        let kb = RAWKEYBOARD {
+            VKey: VK_CAPITAL.0,
+            Flags: RI_KEY_BREAK as u16,
+            ..Default::default()
+        };
+        // SAFETY: Bộ đệm có kích thước chính xác MIN_KB_SIZE.
+        unsafe {
+            std::ptr::write_unaligned(buf.as_mut_ptr().cast::<RAWINPUTHEADER>(), hdr);
+            std::ptr::write_unaligned(buf[HDR_SIZE..].as_mut_ptr().cast::<RAWKEYBOARD>(), kb);
+        }
+        assert!(is_capslock_keyup_buffer(&buf));
+        assert!(!is_capslock_keyup_buffer(&buf[..HDR_SIZE]));
     }
 }

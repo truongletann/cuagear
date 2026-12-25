@@ -237,16 +237,20 @@ impl TrayIcon {
                 NIIF_INFO,
             ),
         };
+        self.show_info(&title, &body, flags == NIIF_WARNING);
+    }
+
+    pub fn show_info(&self, title: &str, body: &str, warning: bool) {
         let mut nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,
             uID: TRAY_ID,
             uFlags: NIF_INFO,
-            dwInfoFlags: flags,
+            dwInfoFlags: if warning { NIIF_WARNING } else { NIIF_INFO },
             ..Default::default()
         };
-        copy_wide_fixed(&mut nid.szInfoTitle, &title);
-        copy_wide_fixed(&mut nid.szInfo, &body);
+        copy_wide_fixed(&mut nid.szInfoTitle, title);
+        copy_wide_fixed(&mut nid.szInfo, body);
         // SAFETY: Gửi thông báo balloon/toast Windows qua Shell_NotifyIconW.
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -263,43 +267,43 @@ impl TrayIcon {
         // SAFETY: Truy vấn tọa độ thực tế của icon trên taskbar.
         unsafe { Shell_NotifyIconGetRect(&id) }.ok()
     }
+}
 
-    pub fn show_context_menu(&self, hfp_guard: bool, autostart: bool) {
-        // SAFETY: Tạo và hiện popup menu Win32 chuẩn, hủy ngay sau TrackPopupMenuEx.
-        unsafe {
-            let Ok(hmenu) = CreatePopupMenu() else {
-                return;
-            };
-            let add = |id: usize, text: &str, checked: Option<bool>| {
-                let w = wide(text);
-                let mut flags = MF_STRING;
-                if let Some(c) = checked {
-                    flags |= if c { MF_CHECKED } else { MF_UNCHECKED };
-                }
-                let _ = AppendMenuW(hmenu, flags, id, PCWSTR(w.as_ptr()));
-            };
-            add(IDM_REFRESH, "Làm mới ngay", None);
-            add(IDM_HFP_GUARD, "Chặn Hands-Free (HFP Guard)", Some(hfp_guard));
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-            add(IDM_OPEN_CONFIG, "Mở file config.toml", None);
-            add(IDM_AUTOSTART, "Khởi động cùng Windows", Some(autostart));
-            add(IDM_UPDATE, "Kiểm tra cập nhật", None);
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-            add(IDM_EXIT, "Thoát cuagear", None);
+pub fn show_context_menu_for(hwnd: HWND, hfp_guard: bool, autostart: bool) {
+    // SAFETY: Tạo và hiện popup menu Win32 chuẩn, hủy ngay sau TrackPopupMenuEx.
+    unsafe {
+        let Ok(hmenu) = CreatePopupMenu() else {
+            return;
+        };
+        let add = |id: usize, text: &str, checked: Option<bool>| {
+            let w = wide(text);
+            let mut flags = MF_STRING;
+            if let Some(c) = checked {
+                flags |= if c { MF_CHECKED } else { MF_UNCHECKED };
+            }
+            let _ = AppendMenuW(hmenu, flags, id, PCWSTR(w.as_ptr()));
+        };
+        add(IDM_REFRESH, "Làm mới ngay", None);
+        add(IDM_HFP_GUARD, "Chặn Hands-Free (HFP Guard)", Some(hfp_guard));
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        add(IDM_OPEN_CONFIG, "Mở file config.toml", None);
+        add(IDM_AUTOSTART, "Khởi động cùng Windows", Some(autostart));
+        add(IDM_UPDATE, "Kiểm tra cập nhật", None);
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        add(IDM_EXIT, "Thoát cuagear", None);
 
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
-            let _ = TrackPopupMenuEx(
-                hmenu,
-                (TPM_RIGHTBUTTON | TPM_RIGHTALIGN | TPM_BOTTOMALIGN).0,
-                pt.x,
-                pt.y,
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(hmenu);
-        }
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = TrackPopupMenuEx(
+            hmenu,
+            (TPM_RIGHTBUTTON | TPM_RIGHTALIGN | TPM_BOTTOMALIGN).0,
+            pt.x,
+            pt.y,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(hmenu);
     }
 }
 

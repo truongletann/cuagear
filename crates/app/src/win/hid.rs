@@ -98,9 +98,9 @@ pub fn enumerate_hid() -> Vec<HidDeviceInfo> {
             continue;
         }
 
-        let mut buf = vec![0u8; req_size as usize];
+        let mut buf = vec![0u32; (req_size as usize).div_ceil(size_of::<u32>())];
         let detail = buf.as_mut_ptr().cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
-        // SAFETY: Bộ đệm đủ req_size byte; đặt cbSize theo chuẩn Win32.
+        // SAFETY: Bộ đệm căn lề 4 byte (u32) đủ req_size byte; đặt cbSize theo chuẩn Win32.
         unsafe {
             (*detail).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
         }
@@ -120,14 +120,14 @@ pub fn enumerate_hid() -> Vec<HidDeviceInfo> {
             continue;
         }
 
-        // SAFETY: DevicePath là chuỗi UTF-16 kết thúc bằng NUL nằm trong buf.
+        // SAFETY: Giới hạn quét NUL theo req_size để không bao giờ đọc vượt bộ đệm.
         let path_w = unsafe {
             let ptr = std::ptr::addr_of!((*detail).DevicePath).cast::<u16>();
-            let mut len = 0usize;
-            while *ptr.add(len) != 0 {
-                len += 1;
-            }
-            std::slice::from_raw_parts(ptr, len)
+            let offset = (ptr as usize).saturating_sub(detail as usize);
+            let max_u16 = (req_size as usize).saturating_sub(offset) / size_of::<u16>();
+            let slice = std::slice::from_raw_parts(ptr, max_u16);
+            let len = slice.iter().position(|&c| c == 0).unwrap_or(max_u16);
+            &slice[..len]
         };
         let path = OsString::from_wide(path_w).to_string_lossy().into_owned();
 
@@ -307,28 +307,38 @@ fn hidpp_exchange(
     let expected_fn_sw = req[3];
 
     // G703 trả lời trên report long (20B) hoặc short (7B) tùy feature.
-    // Đọc ngắn gọn tối đa vài frame để bỏ qua notification không liên quan.
+    // Chỉ lặp tối đa 4 lần nếu nhận frame lệch (notification); nếu timeout hoàn toàn thì thoát ngay
+    // để không làm treo worker khi chuột đang ngủ.
     let mut short_buf = [0u8; 7];
     let mut long_buf = [0u8; 20];
     for _ in 0..4 {
+        let mut saw_any = false;
         if let Some(hl) = h_long
             && let Some(n) = hid_read_overlapped(hl, &mut long_buf, timeout_ms)
-            && n >= 7
-            && (long_buf[1] == expected_dev || expected_dev == 0xFF)
-            && (long_buf[2] == expected_feat && long_buf[3] == expected_fn_sw
-                || long_buf[2] == 0x8F
-                || long_buf[2] == 0xFF)
         {
-            return Some(long_buf[..n].to_vec());
+            saw_any = true;
+            if n >= 7
+                && (long_buf[1] == expected_dev || expected_dev == 0xFF)
+                && (long_buf[2] == expected_feat && long_buf[3] == expected_fn_sw
+                    || long_buf[2] == 0x8F
+                    || long_buf[2] == 0xFF)
+            {
+                return Some(long_buf[..n].to_vec());
+            }
         }
-        if let Some(n) = hid_read_overlapped(h_short, &mut short_buf, timeout_ms / 2)
-            && n >= 7
-            && (short_buf[1] == expected_dev || expected_dev == 0xFF)
-            && (short_buf[2] == expected_feat && short_buf[3] == expected_fn_sw
-                || short_buf[2] == 0x8F
-                || short_buf[2] == 0xFF)
-        {
-            return Some(short_buf[..n].to_vec());
+        if let Some(n) = hid_read_overlapped(h_short, &mut short_buf, timeout_ms / 2) {
+            saw_any = true;
+            if n >= 7
+                && (short_buf[1] == expected_dev || expected_dev == 0xFF)
+                && (short_buf[2] == expected_feat && short_buf[3] == expected_fn_sw
+                    || short_buf[2] == 0x8F
+                    || short_buf[2] == 0xFF)
+            {
+                return Some(short_buf[..n].to_vec());
+            }
+        }
+        if !saw_any {
+            break;
         }
     }
     None
@@ -359,8 +369,10 @@ fn query_g703_on_pid(
     let h_long = long_dev.and_then(|d| open_rw(&d.path, true).ok());
     let hl = h_long.as_ref().map(|h| h.0);
 
-    // 1. Thử Unified Battery (0x1004) -> Battery Status (0x1000) -> Battery Voltage (0x1001)
+    // 1. Thử Unified Battery (0x1004) -> Battery Status (0x1000) -> Battery Voltage (0x1001).
+    // Nếu ngay truy vấn đầu tiên bị timeout (không có phản hồi nào) thì chuột đang ngủ → thoát nhanh.
     let mut battery: Option<hidpp::HidppBattery> = None;
+    let mut timed_out = false;
     for &(feat_id, func_id) in &[
         (hidpp::FEAT_UNIFIED_BATTERY, 0x01u8),
         (hidpp::FEAT_BATTERY_STATUS, 0x00u8),
@@ -370,9 +382,10 @@ fn query_g703_on_pid(
             h_short.0,
             hl,
             hidpp::build_get_feature_index(dev_idx, feat_id),
-            180,
+            160,
         ) else {
-            continue;
+            timed_out = true;
+            break;
         };
         if debug {
             eprintln!("[hidpp pid={pid:04X}] feat {feat_id:04X} idx resp: {resp:02X?}");
@@ -384,9 +397,10 @@ fn query_g703_on_pid(
             h_short.0,
             hl,
             hidpp::build_short_request(dev_idx, fidx, func_id, [0, 0, 0]),
-            180,
+            160,
         ) else {
-            continue;
+            timed_out = true;
+            break;
         };
         if debug {
             eprintln!("[hidpp pid={pid:04X}] battery {feat_id:04X} resp: {bresp:02X?}");
@@ -402,15 +416,17 @@ fn query_g703_on_pid(
         }
     }
 
-    // 2. Đọc DPI hiện tại (0x2201)
+    // 2. Đọc DPI hiện tại (0x2201) chỉ khi chuột còn thức
     let mut dpi = None;
-    if let Some(resp) = hidpp_exchange(
-        h_short.0,
-        hl,
-        hidpp::build_get_feature_index(dev_idx, hidpp::FEAT_ADJUSTABLE_DPI),
-        180,
-    ) && let Some(fidx) = hidpp::parse_feature_index(&resp)
-        && let Some(dresp) = hidpp_exchange(h_short.0, hl, hidpp::build_get_dpi(dev_idx, fidx), 180)
+    if !timed_out
+        && let Some(resp) = hidpp_exchange(
+            h_short.0,
+            hl,
+            hidpp::build_get_feature_index(dev_idx, hidpp::FEAT_ADJUSTABLE_DPI),
+            160,
+        )
+        && let Some(fidx) = hidpp::parse_feature_index(&resp)
+        && let Some(dresp) = hidpp_exchange(h_short.0, hl, hidpp::build_get_dpi(dev_idx, fidx), 160)
         && let Some(cur) = hidpp::parse_current_dpi(&dresp)
     {
         if debug {

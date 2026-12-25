@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use cuagear_core::alerts::{AlertEngine, AlertEvent};
 use cuagear_core::config::{self, Config, UiState};
@@ -15,6 +15,7 @@ use crate::win::{ComGuard, audio, bluetooth, hid};
 pub const WM_APP_REFRESH: u32 = WM_APP + 1;
 pub const WM_APP_ALERT: u32 = WM_APP + 2;
 pub const WM_APP_SHOW_POPUP: u32 = WM_APP + 3;
+pub const WM_APP_UPDATE_DONE: u32 = WM_APP + 4;
 
 #[derive(Debug, Clone)]
 pub struct AppSnapshot {
@@ -60,16 +61,31 @@ pub enum WorkerCmd {
     Shutdown,
 }
 
-pub fn apply_manual_mic_choice(ui_state: &mut UiState, selected: &AudioEndpoint) {
+/// Chọn Mic Hands-Free thủ công chỉ tạm dừng HFP Guard trong phiên hiện tại (không ghi false vào state.toml).
+/// Chọn lại Mic thường sẽ tự bật lại HFP Guard và lưu `preferred_mic`.
+pub fn apply_manual_mic_choice(
+    ui_state: &mut UiState,
+    hfp_paused_for_session: &mut bool,
+    selected: &AudioEndpoint,
+) {
     if selected.is_hands_free {
-        ui_state.hfp_guard = Some(false);
+        *hfp_paused_for_session = true;
     } else {
+        *hfp_paused_for_session = false;
         ui_state.preferred_mic = Some(selected.name.clone());
     }
 }
 
 pub fn merge_config_with_state(cfg: &Config, state: &UiState) -> Config {
     config::merge(cfg, state)
+}
+
+fn effective_config(base_cfg: &Config, ui_state: &UiState, hfp_paused_for_session: bool) -> Config {
+    let mut eff = merge_config_with_state(base_cfg, ui_state);
+    if hfp_paused_for_session {
+        eff.hfp_guard = false;
+    }
+    eff
 }
 
 pub fn config_dir() -> Option<PathBuf> {
@@ -138,6 +154,7 @@ impl AppController {
         let hwnd_raw = hwnd.0 as isize;
         let ctrl_bg = Arc::clone(&controller);
         let tx_audio = tx.clone();
+        let tx_bt = tx.clone();
 
         std::thread::spawn(move || {
             let _com = ComGuard::mta();
@@ -148,25 +165,31 @@ impl AppController {
 
             let mut base_cfg = base_cfg;
             let mut ui_state = ui_state;
+            let mut hfp_paused_for_session = false;
+            let mut hfp_fail_streak = 0u32;
             let mut alert_engine = AlertEngine::new();
             let mut cached_pct: HashMap<String, u8> = HashMap::new();
 
-            // Lần quét đầu tiên ngay khi khởi động
             run_full_refresh(
                 &ctrl_bg,
                 hwnd_raw,
                 &mut base_cfg,
                 &mut cfg_mtime,
                 &ui_state,
+                hfp_paused_for_session,
+                &mut hfp_fail_streak,
                 &mut alert_engine,
                 &mut cached_pct,
                 debug,
             );
+            let mut next_full_poll = Instant::now()
+                + Duration::from_secs(
+                    effective_config(&base_cfg, &ui_state, hfp_paused_for_session)
+                        .poll_interval_secs,
+                );
 
             loop {
-                let wait = Duration::from_secs(
-                    merge_config_with_state(&base_cfg, &ui_state).poll_interval_secs,
-                );
+                let wait = next_full_poll.saturating_duration_since(Instant::now());
                 match rx.recv_timeout(wait) {
                     Ok(WorkerCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) | Ok(WorkerCmd::RefreshNow) => {
@@ -176,13 +199,28 @@ impl AppController {
                             &mut base_cfg,
                             &mut cfg_mtime,
                             &ui_state,
+                            hfp_paused_for_session,
+                            &mut hfp_fail_streak,
                             &mut alert_engine,
                             &mut cached_pct,
                             debug,
                         );
+                        next_full_poll = Instant::now()
+                            + Duration::from_secs(
+                                effective_config(&base_cfg, &ui_state, hfp_paused_for_session)
+                                    .poll_interval_secs,
+                            );
                     }
                     Ok(WorkerCmd::RefreshAudioOnly) => {
-                        refresh_audio_and_hfp(&ctrl_bg, hwnd_raw, &base_cfg, &ui_state, debug);
+                        refresh_audio_and_hfp(
+                            &ctrl_bg,
+                            hwnd_raw,
+                            &base_cfg,
+                            &ui_state,
+                            hfp_paused_for_session,
+                            &mut hfp_fail_streak,
+                            debug,
+                        );
                     }
                     Ok(WorkerCmd::SetG703Dpi(dpi)) => {
                         if let Err(e) = hid::set_g703_dpi(dpi)
@@ -196,10 +234,17 @@ impl AppController {
                             &mut base_cfg,
                             &mut cfg_mtime,
                             &ui_state,
+                            hfp_paused_for_session,
+                            &mut hfp_fail_streak,
                             &mut alert_engine,
                             &mut cached_pct,
                             debug,
                         );
+                        next_full_poll = Instant::now()
+                            + Duration::from_secs(
+                                effective_config(&base_cfg, &ui_state, hfp_paused_for_session)
+                                    .poll_interval_secs,
+                            );
                     }
                     Ok(WorkerCmd::SetBtRadio(on)) => {
                         if let Err(e) = bluetooth::set_radio_enabled(on)
@@ -214,36 +259,39 @@ impl AppController {
                             &mut base_cfg,
                             &mut cfg_mtime,
                             &ui_state,
+                            hfp_paused_for_session,
+                            &mut hfp_fail_streak,
                             &mut alert_engine,
                             &mut cached_pct,
                             debug,
                         );
+                        next_full_poll = Instant::now()
+                            + Duration::from_secs(
+                                effective_config(&base_cfg, &ui_state, hfp_paused_for_session)
+                                    .poll_interval_secs,
+                            );
                     }
                     Ok(WorkerCmd::ToggleBtDevice {
                         address,
                         name,
                         connect,
                     }) => {
-                        let res = if connect {
-                            bluetooth::connect_and_switch_audio(address, &name, 8_000)
-                        } else {
-                            bluetooth::set_device_connected(address, false)
-                        };
-                        if let Err(e) = res
-                            && debug
-                        {
-                            eprintln!("[worker] ToggleBtDevice({name}, {connect}) lỗi: {e}");
-                        }
-                        run_full_refresh(
-                            &ctrl_bg,
-                            hwnd_raw,
-                            &mut base_cfg,
-                            &mut cfg_mtime,
-                            &ui_state,
-                            &mut alert_engine,
-                            &mut cached_pct,
-                            debug,
-                        );
+                        // Chạy trên luồng phụ ngắn hạn để không làm treo worker (tối đa 8s khi connect).
+                        let tx_done = tx_bt.clone();
+                        std::thread::spawn(move || {
+                            let _com = ComGuard::mta();
+                            let res = if connect {
+                                bluetooth::connect_and_switch_audio(address, &name, 8_000)
+                            } else {
+                                bluetooth::set_device_connected(address, false)
+                            };
+                            if let Err(e) = res
+                                && debug
+                            {
+                                eprintln!("[bt-async] ToggleBtDevice({name}, {connect}) lỗi: {e}");
+                            }
+                            let _ = tx_done.send(WorkerCmd::RefreshNow);
+                        });
                     }
                     Ok(WorkerCmd::SetAudioOutput(id)) => {
                         if let Err(e) = audio::set_default_output(&id)
@@ -251,7 +299,15 @@ impl AppController {
                         {
                             eprintln!("[worker] SetAudioOutput lỗi: {e}");
                         }
-                        refresh_audio_and_hfp(&ctrl_bg, hwnd_raw, &base_cfg, &ui_state, debug);
+                        refresh_audio_and_hfp(
+                            &ctrl_bg,
+                            hwnd_raw,
+                            &base_cfg,
+                            &ui_state,
+                            hfp_paused_for_session,
+                            &mut hfp_fail_streak,
+                            debug,
+                        );
                     }
                     Ok(WorkerCmd::SetAudioInput(id)) => {
                         let selected = ctrl_bg
@@ -259,22 +315,53 @@ impl AppController {
                             .audio_endpoints
                             .into_iter()
                             .find(|e| e.id == id);
-                        if let Some(ep) = selected {
-                            apply_manual_mic_choice(&mut ui_state, &ep);
-                            save_ui_state(&ui_state);
+                        match audio::set_default_input(&id) {
+                            Ok(()) => {
+                                if let Some(ep) = selected {
+                                    apply_manual_mic_choice(
+                                        &mut ui_state,
+                                        &mut hfp_paused_for_session,
+                                        &ep,
+                                    );
+                                    if !ep.is_hands_free {
+                                        save_ui_state(&ui_state);
+                                    }
+                                    hfp_fail_streak = 0;
+                                }
+                            }
+                            Err(e) => {
+                                if debug {
+                                    eprintln!("[worker] SetAudioInput lỗi: {e}");
+                                }
+                            }
                         }
-                        if let Err(e) = audio::set_default_input(&id)
-                            && debug
-                        {
-                            eprintln!("[worker] SetAudioInput lỗi: {e}");
-                        }
-                        refresh_audio_and_hfp(&ctrl_bg, hwnd_raw, &base_cfg, &ui_state, debug);
+                        refresh_audio_and_hfp(
+                            &ctrl_bg,
+                            hwnd_raw,
+                            &base_cfg,
+                            &ui_state,
+                            hfp_paused_for_session,
+                            &mut hfp_fail_streak,
+                            debug,
+                        );
                     }
                     Ok(WorkerCmd::ToggleHfpGuard) => {
-                        let current = merge_config_with_state(&base_cfg, &ui_state).hfp_guard;
+                        let current =
+                            effective_config(&base_cfg, &ui_state, hfp_paused_for_session)
+                                .hfp_guard;
+                        hfp_paused_for_session = false;
+                        hfp_fail_streak = 0;
                         ui_state.hfp_guard = Some(!current);
                         save_ui_state(&ui_state);
-                        refresh_audio_and_hfp(&ctrl_bg, hwnd_raw, &base_cfg, &ui_state, debug);
+                        refresh_audio_and_hfp(
+                            &ctrl_bg,
+                            hwnd_raw,
+                            &base_cfg,
+                            &ui_state,
+                            hfp_paused_for_session,
+                            &mut hfp_fail_streak,
+                            debug,
+                        );
                     }
                 }
             }
@@ -323,29 +410,62 @@ fn maybe_reload_config(base_cfg: &mut Config, cfg_mtime: &mut Option<SystemTime>
     }
 }
 
-fn enforce_hfp(eff: &Config, endpoints: &[AudioEndpoint], debug: bool) -> bool {
-    match audio::decide_hfp_action(
+fn enforce_hfp(
+    eff: &Config,
+    endpoints: &[AudioEndpoint],
+    fail_streak: &mut u32,
+    debug: bool,
+) -> bool {
+    if *fail_streak >= 3 {
+        return false;
+    }
+    let actions = audio::decide_hfp_actions(
         eff.hfp_guard,
         audio::is_internal_switch(),
         &eff.preferred_mic,
         endpoints,
-    ) {
-        audio::HfpAction::None => false,
-        audio::HfpAction::RestoreCapture(id) => {
-            if debug {
-                eprintln!("[hfp-guard] khôi phục Mic về {id}");
-            }
-            let _ = audio::set_default_input(&id);
-            true
+    );
+    if actions.is_empty() {
+        *fail_streak = 0;
+        return false;
+    }
+
+    let mut changed = false;
+    if let Some(cap_id) = actions.restore_capture {
+        if debug {
+            eprintln!("[hfp-guard] khôi phục Mic về {cap_id}");
         }
-        audio::HfpAction::RestoreCommRender(id) => {
-            if debug {
-                eprintln!("[hfp-guard] khôi phục Render eCommunications về {id}");
+        match audio::set_default_input(&cap_id) {
+            Ok(()) => {
+                *fail_streak = 0;
+                changed = true;
             }
-            let _ = audio::set_default_comm_endpoint(&id);
-            true
+            Err(e) => {
+                *fail_streak += 1;
+                if debug {
+                    eprintln!("[hfp-guard] khôi phục Mic lỗi: {e}");
+                }
+            }
         }
     }
+    if let Some(ren_id) = actions.restore_comm_render {
+        if debug {
+            eprintln!("[hfp-guard] khôi phục Render eCommunications về {ren_id}");
+        }
+        match audio::set_default_comm_endpoint(&ren_id) {
+            Ok(()) => {
+                *fail_streak = 0;
+                changed = true;
+            }
+            Err(e) => {
+                *fail_streak += 1;
+                if debug {
+                    eprintln!("[hfp-guard] khôi phục Render eComm lỗi: {e}");
+                }
+            }
+        }
+    }
+    changed
 }
 
 fn refresh_audio_and_hfp(
@@ -353,11 +473,13 @@ fn refresh_audio_and_hfp(
     hwnd_raw: isize,
     base_cfg: &Config,
     ui_state: &UiState,
+    hfp_paused_for_session: bool,
+    hfp_fail_streak: &mut u32,
     debug: bool,
 ) {
-    let eff = merge_config_with_state(base_cfg, ui_state);
+    let eff = effective_config(base_cfg, ui_state, hfp_paused_for_session);
     let mut eps = audio::list_endpoints().unwrap_or_default();
-    if enforce_hfp(&eff, &eps, debug) {
+    if enforce_hfp(&eff, &eps, hfp_fail_streak, debug) {
         eps = audio::list_endpoints().unwrap_or(eps);
     }
     if let Ok(mut snap) = ctrl.snapshot.lock() {
@@ -375,12 +497,14 @@ fn run_full_refresh(
     base_cfg: &mut Config,
     cfg_mtime: &mut Option<SystemTime>,
     ui_state: &UiState,
+    hfp_paused_for_session: bool,
+    hfp_fail_streak: &mut u32,
     alert_engine: &mut AlertEngine,
     cached_pct: &mut HashMap<String, u8>,
     debug: bool,
 ) {
     maybe_reload_config(base_cfg, cfg_mtime);
-    let eff = merge_config_with_state(base_cfg, ui_state);
+    let eff = effective_config(base_cfg, ui_state, hfp_paused_for_session);
 
     let mut devices = Vec::new();
     if let Some(g703) = hid::poll_g703(
@@ -421,7 +545,7 @@ fn run_full_refresh(
     }
 
     let mut eps = audio::list_endpoints().unwrap_or_default();
-    if enforce_hfp(&eff, &eps, debug) {
+    if enforce_hfp(&eff, &eps, hfp_fail_streak, debug) {
         eps = audio::list_endpoints().unwrap_or(eps);
     }
 
@@ -474,11 +598,12 @@ mod tests {
     }
 
     #[test]
-    fn manual_hands_free_mic_selection_pauses_hfp_guard() {
+    fn manual_hands_free_mic_pauses_session_only_without_persisting_false() {
         let mut st = UiState {
             hfp_guard: Some(true),
             preferred_mic: Some("LCS USB Audio".into()),
         };
+        let mut paused = false;
         let hfp_ep = AudioEndpoint {
             id: "hfp".into(),
             name: "Headset (AirPods Hands-Free)".into(),
@@ -488,8 +613,9 @@ mod tests {
             is_hands_free: true,
             is_bluetooth: true,
         };
-        apply_manual_mic_choice(&mut st, &hfp_ep);
-        assert_eq!(st.hfp_guard, Some(false));
+        apply_manual_mic_choice(&mut st, &mut paused, &hfp_ep);
+        assert!(paused);
+        assert_eq!(st.hfp_guard, Some(true));
 
         let usb_ep = AudioEndpoint {
             id: "usb".into(),
@@ -500,7 +626,8 @@ mod tests {
             is_hands_free: false,
             is_bluetooth: false,
         };
-        apply_manual_mic_choice(&mut st, &usb_ep);
+        apply_manual_mic_choice(&mut st, &mut paused, &usb_ep);
+        assert!(!paused);
         assert_eq!(st.preferred_mic.as_deref(), Some("Microphone (Desk USB)"));
     }
 }

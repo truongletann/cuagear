@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use cuagear_core::config::default_config_template;
-use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, LPARAM, WPARAM};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_EXPAND_SZ, REG_VALUE_TYPE, RegCloseKey,
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
@@ -22,6 +22,23 @@ use super::{http, wide};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateOutcome {
+    UpToDate(String),
+    Available(String),
+    Updated(String),
+}
+
+impl UpdateOutcome {
+    pub fn summary(&self) -> String {
+        match self {
+            Self::UpToDate(tag) => format!("cuagear đang là bản mới nhất ({tag})."),
+            Self::Available(tag) => format!("Có bản mới {tag} trên GitHub Releases."),
+            Self::Updated(tag) => format!("Đã cập nhật cuagear lên {tag} và đang khởi động lại."),
+        }
+    }
+}
 
 fn install_dir() -> Result<PathBuf, String> {
     std::env::var_os("LOCALAPPDATA")
@@ -75,7 +92,7 @@ fn update_user_path(dir: &str, add: bool) -> Result<(), String> {
 
         let mut kind = REG_VALUE_TYPE(0);
         let mut len = 0u32;
-        let _ = RegQueryValueExW(
+        let q1 = RegQueryValueExW(
             hkey,
             PCWSTR(path_name.as_ptr()),
             None,
@@ -83,25 +100,30 @@ fn update_user_path(dir: &str, add: bool) -> Result<(), String> {
             None,
             Some(&mut len),
         );
-        let current = if len >= 2 {
-            let mut buf = vec![0u16; (len as usize) / 2];
-            if RegQueryValueExW(
+
+        let current = if q1 == ERROR_FILE_NOT_FOUND {
+            String::new()
+        } else if q1.is_err() {
+            let _ = RegCloseKey(hkey);
+            return Err(format!("không đọc được kích thước User PATH: {q1:?}"));
+        } else if len == 0 {
+            String::new()
+        } else {
+            let mut buf = vec![0u16; (len as usize).div_ceil(2)];
+            let q2 = RegQueryValueExW(
                 hkey,
                 PCWSTR(path_name.as_ptr()),
                 None,
                 Some(&mut kind),
                 Some(buf.as_mut_ptr().cast()),
                 Some(&mut len),
-            )
-            .is_ok()
-            {
-                let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-                String::from_utf16_lossy(&buf[..end])
-            } else {
-                String::new()
+            );
+            if q2.is_err() {
+                let _ = RegCloseKey(hkey);
+                return Err(format!("không đọc được User PATH: {q2:?}"));
             }
-        } else {
-            String::new()
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            String::from_utf16_lossy(&buf[..end])
         };
 
         let updated = if add {
@@ -187,7 +209,10 @@ pub fn run_install() -> Result<(), String> {
 
     stop_other_instances();
     std::fs::create_dir_all(&dir).map_err(|e| format!("tạo thư mục cài lỗi: {e}"))?;
-    if !src.eq(&dst) {
+    if !src
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&dst.to_string_lossy())
+    {
         std::fs::copy(&src, &dst).map_err(|e| format!("sao chép cuagear.exe lỗi: {e}"))?;
     }
     update_user_path(&dir.to_string_lossy(), true)?;
@@ -212,7 +237,6 @@ pub fn run_uninstall(all: bool) -> Result<(), String> {
         let _ = std::fs::remove_dir_all(&cfg);
     }
 
-    // Tự xóa thư mục cài đặt sau khi tiến trình hiện tại thoát hẳn.
     let dir_s = dir.to_string_lossy().replace('"', "");
     let script = format!("ping 127.0.0.1 -n 2 > nul & rmdir /S /Q \"{dir_s}\"");
     let _ = Command::new("cmd")
@@ -228,7 +252,7 @@ pub fn run_uninstall(all: bool) -> Result<(), String> {
     Ok(())
 }
 
-pub fn run_update(check_only: bool) -> Result<(), String> {
+pub fn run_update(check_only: bool) -> Result<UpdateOutcome, String> {
     let path = format!("/{REPO}/releases/latest");
     let resp = http::get("github.com", &path, false)?;
     let Some(loc) = resp.location.as_deref() else {
@@ -242,12 +266,10 @@ pub fn run_update(check_only: bool) -> Result<(), String> {
     };
     let cur = env!("CARGO_PKG_VERSION");
     if !is_newer(tag, cur) {
-        println!("cuagear {cur} đang là bản mới nhất (latest: {tag}).");
-        return Ok(());
+        return Ok(UpdateOutcome::UpToDate(tag.to_string()));
     }
-    println!("Có bản mới: {tag} (hiện tại: {cur}).");
     if check_only {
-        return Ok(());
+        return Ok(UpdateOutcome::Available(tag.to_string()));
     }
     if !has_configured_key() {
         return Err("chưa cấu hình khóa công khai Ed25519 — từ chối tự thay binary chưa ký".into());
@@ -275,11 +297,15 @@ pub fn run_update(check_only: bool) -> Result<(), String> {
         let _ = std::fs::rename(&old_exe, &cur_exe);
         return Err(format!("ghi bản mới lỗi: {e}"));
     }
-    let _ = Command::new(&cur_exe)
+
+    // Trì hoãn khởi chạy bản mới ~1s để tiến trình cũ kịp thoát và nhả SingleInstance Mutex.
+    let exe_s = cur_exe.to_string_lossy().replace('"', "");
+    let script = format!("ping 127.0.0.1 -n 2 > nul & start \"\" \"{exe_s}\"");
+    let _ = Command::new("cmd")
+        .args(["/C", &script])
         .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
         .spawn();
-    println!("Đã cập nhật cuagear lên {tag}.");
-    Ok(())
+    Ok(UpdateOutcome::Updated(tag.to_string()))
 }
 
 pub fn open_or_create_config() -> Result<(), String> {
@@ -303,4 +329,28 @@ pub fn open_or_create_config() -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_outcome_formats_messages() {
+        assert!(
+            UpdateOutcome::UpToDate("v0.1.0".into())
+                .summary()
+                .contains("v0.1.0")
+        );
+        assert!(
+            UpdateOutcome::Available("v0.2.0".into())
+                .summary()
+                .contains("v0.2.0")
+        );
+        assert!(
+            UpdateOutcome::Updated("v0.2.0".into())
+                .summary()
+                .contains("v0.2.0")
+        );
+    }
 }

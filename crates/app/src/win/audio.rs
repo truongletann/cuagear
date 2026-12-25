@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use cuagear_core::model::AudioEndpoint;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
@@ -15,10 +16,17 @@ use windows::core::{GUID, HRESULT, IUnknown, PCWSTR, implement};
 
 use super::{ComGuard, wide};
 
-static INTERNAL_SWITCH: AtomicBool = AtomicBool::new(false);
+static SUPPRESS_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 pub fn is_internal_switch() -> bool {
-    INTERNAL_SWITCH.load(Ordering::SeqCst)
+    now_ms() < SUPPRESS_UNTIL_MS.load(Ordering::SeqCst)
 }
 
 const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
@@ -57,7 +65,7 @@ fn call_set_default_endpoint(endpoint_id: &str, roles: &[ERole]) -> Result<(), S
         return Err(format!("QueryInterface(IPolicyConfig) lỗi: {hr:?}"));
     }
 
-    INTERNAL_SWITCH.store(true, Ordering::SeqCst);
+    SUPPRESS_UNTIL_MS.store(now_ms().saturating_add(700), Ordering::SeqCst);
     let wid = wide(endpoint_id);
     let mut result = Ok(());
     // SAFETY: `raw` là con trỏ IPolicyConfig hợp lệ vừa QueryInterface; `wid` sống hết vòng lặp.
@@ -72,7 +80,7 @@ fn call_set_default_endpoint(endpoint_id: &str, roles: &[ERole]) -> Result<(), S
         }
         (vtbl.release)(raw);
     }
-    INTERNAL_SWITCH.store(false, Ordering::SeqCst);
+    SUPPRESS_UNTIL_MS.store(now_ms().saturating_add(700), Ordering::SeqCst);
     result
 }
 
@@ -164,6 +172,19 @@ pub fn list_endpoints() -> Result<Vec<AudioEndpoint>, String> {
     Ok(out)
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HfpActions {
+    pub restore_capture: Option<String>,
+    pub restore_comm_render: Option<String>,
+}
+
+impl HfpActions {
+    pub fn is_empty(&self) -> bool {
+        self.restore_capture.is_none() && self.restore_comm_render.is_none()
+    }
+}
+
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HfpAction {
     None,
@@ -171,14 +192,15 @@ pub enum HfpAction {
     RestoreCommRender(String),
 }
 
-pub fn decide_hfp_action(
+pub fn decide_hfp_actions(
     guard_enabled: bool,
     internal_switch: bool,
     preferred_mic: &str,
     endpoints: &[AudioEndpoint],
-) -> HfpAction {
+) -> HfpActions {
+    let mut out = HfpActions::default();
     if !guard_enabled || internal_switch {
-        return HfpAction::None;
+        return out;
     }
 
     let capture_on_hfp = endpoints
@@ -196,7 +218,7 @@ pub fn decide_hfp_action(
             })
             .or_else(|| endpoints.iter().find(|e| e.is_input && !e.is_hands_free));
         if let Some(mic) = target {
-            return HfpAction::RestoreCapture(mic.id.clone());
+            out.restore_capture = Some(mic.id.clone());
         }
     }
 
@@ -208,12 +230,29 @@ pub fn decide_hfp_action(
             .iter()
             .find(|e| !e.is_input && !e.is_hands_free && e.is_default)
             .or_else(|| endpoints.iter().find(|e| !e.is_input && !e.is_hands_free));
-        if let Some(out) = target {
-            return HfpAction::RestoreCommRender(out.id.clone());
+        if let Some(render) = target {
+            out.restore_comm_render = Some(render.id.clone());
         }
     }
 
-    HfpAction::None
+    out
+}
+
+#[cfg(test)]
+pub fn decide_hfp_action(
+    guard_enabled: bool,
+    internal_switch: bool,
+    preferred_mic: &str,
+    endpoints: &[AudioEndpoint],
+) -> HfpAction {
+    let a = decide_hfp_actions(guard_enabled, internal_switch, preferred_mic, endpoints);
+    if let Some(id) = a.restore_capture {
+        HfpAction::RestoreCapture(id)
+    } else if let Some(id) = a.restore_comm_render {
+        HfpAction::RestoreCommRender(id)
+    } else {
+        HfpAction::None
+    }
 }
 
 #[implement(IMMNotificationClient)]
@@ -366,5 +405,18 @@ mod tests {
             decide_hfp_action(true, false, "LCS USB Audio", &eps),
             HfpAction::RestoreCommRender("stereo".into())
         );
+    }
+
+    #[test]
+    fn restores_capture_and_comm_render_simultaneously() {
+        let eps = vec![
+            ep("stereo", "Headphones (AirPods 3 Stereo)", false, true, false, false),
+            ep("hfp-out", "Headset (AirPods Hands-Free AG Audio)", false, false, true, true),
+            ep("hfp-in", "Headset (AirPods Hands-Free)", true, true, true, true),
+            ep("lcs", "Microphone (LCS USB Audio)", true, false, false, false),
+        ];
+        let actions = decide_hfp_actions(true, false, "LCS USB Audio", &eps);
+        assert_eq!(actions.restore_capture.as_deref(), Some("lcs"));
+        assert_eq!(actions.restore_comm_render.as_deref(), Some("stereo"));
     }
 }
