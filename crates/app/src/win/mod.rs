@@ -1,6 +1,8 @@
 pub mod audio;
 pub mod bluetooth;
 pub mod hid;
+pub mod osd;
+pub mod popup;
 pub mod probe;
 pub mod tray;
 
