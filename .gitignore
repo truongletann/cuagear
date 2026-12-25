@@ -1,9 +1,4 @@
 /target/
-*.pdb
-*.exe
-node_modules/
-dist/
-.env
+.worktrees/
 .superpowers/
-.DS_Store
-Thumbs.db
+*.log
