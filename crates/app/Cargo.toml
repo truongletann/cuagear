@@ -10,6 +10,7 @@ ed25519-compact = { version = "2.6.1", default-features = false, features = ["op
 lexopt = "0.3.2"
 
 [target.'cfg(windows)'.dependencies]
+windows-core = "0.61"
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",

@@ -3,8 +3,9 @@ use std::ptr::null_mut;
 use cuagear_core::model::BluetoothDevice;
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
 use windows::Win32::Devices::Bluetooth::{
-    BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS, BluetoothFindDeviceClose,
-    BluetoothFindFirstDevice, BluetoothFindNextDevice,
+    BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS, BLUETOOTH_SERVICE_DISABLE,
+    BLUETOOTH_SERVICE_ENABLE, BluetoothFindDeviceClose, BluetoothFindFirstDevice,
+    BluetoothFindNextDevice, BluetoothSetServiceState,
 };
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_DevNode_PropertyW, CM_Get_Device_ID_List_SizeW,
@@ -39,6 +40,73 @@ pub fn radio_enabled() -> Result<bool, String> {
     };
     let state = radio.State().map_err(|e| format!("Radio.State lỗi: {e}"))?;
     Ok(state == RadioState::On)
+}
+
+pub fn set_radio_enabled(enabled: bool) -> Result<(), String> {
+    let Some(radio) = find_bt_radio()? else {
+        return Err("không tìm thấy bộ thu phát Bluetooth".into());
+    };
+    let target = if enabled {
+        RadioState::On
+    } else {
+        RadioState::Off
+    };
+    let op = radio
+        .SetStateAsync(target)
+        .map_err(|e| format!("Radio.SetStateAsync lỗi: {e}"))?;
+    let _ = op.get().map_err(|e| format!("Radio.SetStateAsync wait lỗi: {e}"))?;
+    Ok(())
+}
+
+/// Standard Bluetooth AudioSink (A2DP) & Handsfree Service UUIDs.
+const UUID_AUDIO_SINK: GUID = GUID::from_u128(0x0000110B_0000_1000_8000_00805F9B34FB);
+const UUID_HANDSFREE: GUID = GUID::from_u128(0x0000111E_0000_1000_8000_00805F9B34FB);
+
+pub fn set_device_connected(address: u64, connect: bool) -> Result<(), String> {
+    let mut info = BLUETOOTH_DEVICE_INFO {
+        dwSize: size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+        ..Default::default()
+    };
+    info.Address.Anonymous.ullLong = address;
+    let flag = if connect {
+        BLUETOOTH_SERVICE_ENABLE
+    } else {
+        BLUETOOTH_SERVICE_DISABLE
+    };
+    let mut any_ok = false;
+    for uuid in [&UUID_AUDIO_SINK, &UUID_HANDSFREE] {
+        // SAFETY: info.dwSize và địa chỉ Bluetooth hợp lệ; hRadio = None dùng tất cả radio.
+        let rc = unsafe { BluetoothSetServiceState(None, &info, uuid, flag) };
+        if rc == 0 {
+            any_ok = true;
+        }
+    }
+    if any_ok {
+        Ok(())
+    } else {
+        Err("không thay đổi được trạng thái kết nối thiết bị Bluetooth".into())
+    }
+}
+
+pub fn connect_and_switch_audio(
+    address: u64,
+    name_hint: &str,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    set_device_connected(address, true)?;
+    let hint = name_hint.to_lowercase();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    while std::time::Instant::now() < deadline {
+        if let Ok(eps) = super::audio::list_endpoints()
+            && let Some(ep) = eps.iter().find(|e| {
+                !e.is_input && !e.is_hands_free && e.name.to_lowercase().contains(&hint)
+            })
+        {
+            return super::audio::set_default_output(&ep.id);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    Ok(())
 }
 
 pub fn list_paired_devices() -> Vec<BluetoothDevice> {
