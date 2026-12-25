@@ -1,0 +1,9 @@
+/target/
+*.pdb
+*.exe
+node_modules/
+dist/
+.env
+.superpowers/
+.DS_Store
+Thumbs.db
