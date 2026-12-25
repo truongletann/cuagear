@@ -1,9 +1,11 @@
 pub mod audio;
 pub mod bluetooth;
 pub mod hid;
+pub mod http;
 pub mod osd;
 pub mod popup;
 pub mod probe;
+pub mod setup;
 pub mod tray;
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};

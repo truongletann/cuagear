@@ -77,8 +77,6 @@ pub struct Layout {
     pub hits: Vec<HitRegion>,
     pub device_rows: Vec<DeviceRowLayout>,
     pub audio_divider_y: f32,
-    pub visible_outputs: Vec<AudioEndpoint>,
-    pub visible_inputs: Vec<AudioEndpoint>,
 }
 
 fn contains_ci(haystack: &str, needle: &str) -> bool {
@@ -244,8 +242,6 @@ pub fn compute_layout(snapshot: &AppSnapshot, width: f32) -> Layout {
         hits,
         device_rows,
         audio_divider_y,
-        visible_outputs: outputs,
-        visible_inputs: inputs,
     }
 }
 
@@ -307,7 +303,6 @@ fn palette(dark: bool) -> Palette {
 struct PopupInner {
     controller: Arc<AppController>,
     d2d: ID2D1Factory,
-    dwrite: IDWriteFactory,
     fmt_title: IDWriteTextFormat,
     fmt_body: IDWriteTextFormat,
     fmt_small: IDWriteTextFormat,
@@ -365,7 +360,6 @@ impl PopupInner {
         Ok(Self {
             controller,
             d2d,
-            dwrite,
             fmt_title,
             fmt_body,
             fmt_small,
@@ -1035,9 +1029,10 @@ mod tests {
         };
         let layout = compute_layout(&snap, 340.0);
         let names: Vec<&str> = layout
-            .visible_outputs
+            .hits
             .iter()
-            .map(|e| e.name.as_str())
+            .filter(|h| matches!(h.action, PopupAction::SetAudioOutput(_)))
+            .map(|h| h.label.as_str())
             .collect();
         assert_eq!(names, vec!["Speakers (2- SMSL USB DAC)", "LG ULTRAFINE"]);
     }

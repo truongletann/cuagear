@@ -45,3 +45,6 @@ windows = { version = "0.61", features = [
     "Devices_Radios",
     "Foundation_Collections",
 ] }
+
+[build-dependencies]
+embed-resource = "3.0.12"
