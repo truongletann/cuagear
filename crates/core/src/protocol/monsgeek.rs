@@ -44,15 +44,15 @@ pub fn parse_battery_feature_response(buf: &[u8]) -> Option<MonsgeekBattery> {
     }
 
     let level = payload[OFF_LEVEL];
-    let online = payload[OFF_ONLINE] != 0;
-    let charging = payload[OFF_CHARGING] != 0;
+    let online = (1..=100).contains(&level);
+    let charging = online && payload[OFF_CHARGING] == 1;
 
-    if level > 100 && online {
+    if level > 100 {
         return None;
     }
 
     Some(MonsgeekBattery {
-        percent: level.min(100),
+        percent: level,
         charging,
         online,
     })
@@ -127,6 +127,20 @@ mod tests {
                 percent: 100,
                 charging: true,
                 online: true,
+            })
+        );
+
+        // Live captured sleeping dongle response from 3151:4011
+        let mut live_sleep = [0u8; 65];
+        live_sleep[4] = 0x01;
+        live_sleep[5] = 0x01;
+        live_sleep[6] = 0x01;
+        assert_eq!(
+            parse_battery_feature_response(&live_sleep),
+            Some(MonsgeekBattery {
+                percent: 0,
+                charging: false,
+                online: false,
             })
         );
 

@@ -87,7 +87,7 @@ pub fn parse_battery_voltage(resp: &[u8]) -> Option<HidppBattery> {
     }
     let mv = u16::from_be_bytes([resp[4], resp[5]]);
     let flags = resp[6];
-    let power = if flags & 0x20 != 0 {
+    let power = if (flags & 0x20 != 0) || (flags & 0x80 != 0 && (flags & 0x07) == 1) {
         PowerState::Full
     } else if flags & 0x80 != 0 {
         PowerState::Charging
@@ -233,6 +233,16 @@ mod tests {
         let dis = parse_battery_voltage(&[0x10, 0x01, 0x06, 0x0A, 0x0E, 0xA6, 0x00]).unwrap();
         assert_eq!(dis.power, PowerState::Discharging);
         assert!(dis.percent >= 20 && dis.percent <= 60);
+        // Live G703 HERO wired capture: 4225 mV (0x1081), flags=0x80 -> 100% Charging
+        let live = parse_battery_voltage(&[
+            0x11, 0xFF, 0x06, 0x0A, 0x10, 0x81, 0x80, 0x00,
+        ])
+        .unwrap();
+        assert_eq!(live.percent, 100);
+        assert_eq!(live.power, PowerState::Charging);
+        // flags=0x81 -> Full
+        let full = parse_battery_voltage(&[0x11, 0xFF, 0x06, 0x0A, 0x10, 0x81, 0x81]).unwrap();
+        assert_eq!(full.power, PowerState::Full);
     }
 
     #[test]
