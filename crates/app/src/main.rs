@@ -2,6 +2,7 @@
 
 mod cli;
 mod install;
+mod state;
 mod update;
 mod win;
 
