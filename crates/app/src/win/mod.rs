@@ -2,6 +2,7 @@ pub mod audio;
 pub mod bluetooth;
 pub mod hid;
 pub mod probe;
+pub mod tray;
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
