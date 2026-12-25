@@ -1,0 +1,287 @@
+use crate::model::{BatteryDevice, DeviceKind, PowerState};
+
+pub const VID_LOGITECH: u16 = 0x046D;
+pub const PID_G703_WIRED: u16 = 0xC090;
+pub const PID_G703_RECEIVER: u16 = 0xC539;
+pub const USAGE_PAGE_HIDPP: u16 = 0xFF00;
+pub const REPORT_SHORT: u8 = 0x10;
+pub const REPORT_LONG: u8 = 0x11;
+pub const FEAT_UNIFIED_BATTERY: u16 = 0x1004;
+pub const FEAT_BATTERY_STATUS: u16 = 0x1000;
+pub const FEAT_BATTERY_VOLTAGE: u16 = 0x1001;
+pub const FEAT_ADJUSTABLE_DPI: u16 = 0x2201;
+pub const SW_ID: u8 = 0x0A;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HidppBattery {
+    pub percent: u8,
+    pub power: PowerState,
+}
+
+fn valid_hidpp_response(resp: &[u8]) -> bool {
+    if resp.len() < 7 {
+        return false;
+    }
+    if resp[0] != REPORT_SHORT && resp[0] != REPORT_LONG {
+        return false;
+    }
+    resp[2] != 0x8F && resp[2] != 0xFF
+}
+
+pub fn build_short_request(dev_idx: u8, feat_idx: u8, func_id: u8, params: [u8; 3]) -> [u8; 7] {
+    [
+        REPORT_SHORT,
+        dev_idx,
+        feat_idx,
+        ((func_id & 0x0F) << 4) | (SW_ID & 0x0F),
+        params[0],
+        params[1],
+        params[2],
+    ]
+}
+
+pub fn build_get_feature_index(dev_idx: u8, feature_id: u16) -> [u8; 7] {
+    let [hi, lo] = feature_id.to_be_bytes();
+    build_short_request(dev_idx, 0x00, 0x00, [hi, lo, 0x00])
+}
+
+pub fn parse_feature_index(resp: &[u8]) -> Option<u8> {
+    if !valid_hidpp_response(resp) {
+        return None;
+    }
+    let idx = resp[4];
+    (idx != 0).then_some(idx)
+}
+
+pub fn parse_unified_battery(resp: &[u8]) -> Option<HidppBattery> {
+    if !valid_hidpp_response(resp) {
+        return None;
+    }
+    let percent = resp[4].min(100);
+    let power = match resp[6] {
+        0 => PowerState::Discharging,
+        1 | 2 => PowerState::Charging,
+        3 => PowerState::Full,
+        _ => PowerState::Discharging,
+    };
+    Some(HidppBattery { percent, power })
+}
+
+pub fn parse_battery_status(resp: &[u8]) -> Option<HidppBattery> {
+    if !valid_hidpp_response(resp) {
+        return None;
+    }
+    let percent = resp[4].min(100);
+    let power = match resp[6] {
+        0 => PowerState::Discharging,
+        1 | 2 | 4 => PowerState::Charging,
+        3 => PowerState::Full,
+        _ => PowerState::Discharging,
+    };
+    Some(HidppBattery { percent, power })
+}
+
+pub fn parse_battery_voltage(resp: &[u8]) -> Option<HidppBattery> {
+    if !valid_hidpp_response(resp) {
+        return None;
+    }
+    let mv = u16::from_be_bytes([resp[4], resp[5]]);
+    let flags = resp[6];
+    let power = if flags & 0x20 != 0 {
+        PowerState::Full
+    } else if flags & 0x80 != 0 {
+        PowerState::Charging
+    } else {
+        PowerState::Discharging
+    };
+    let percent = lipo_mv_to_percent(mv);
+    Some(HidppBattery { percent, power })
+}
+
+fn lipo_mv_to_percent(mv: u16) -> u8 {
+    const TABLE: &[(u16, u8)] = &[
+        (4186, 100),
+        (4067, 90),
+        (3989, 80),
+        (3922, 70),
+        (3859, 60),
+        (3811, 50),
+        (3778, 40),
+        (3751, 30),
+        (3717, 20),
+        (3671, 10),
+        (3500, 0),
+    ];
+    if mv >= TABLE[0].0 {
+        return 100;
+    }
+    for win in TABLE.windows(2) {
+        let (hi_v, hi_p) = win[0];
+        let (lo_v, lo_p) = win[1];
+        if mv >= lo_v {
+            let span_v = (hi_v - lo_v) as u32;
+            let span_p = (hi_p - lo_p) as u32;
+            let off = (mv - lo_v) as u32;
+            return (lo_p as u32 + (off * span_p) / span_v) as u8;
+        }
+    }
+    0
+}
+
+pub fn build_get_dpi(dev_idx: u8, feat_idx: u8) -> [u8; 7] {
+    build_short_request(dev_idx, feat_idx, 0x02, [0x00, 0x00, 0x00])
+}
+
+pub fn parse_current_dpi(resp: &[u8]) -> Option<u16> {
+    if !valid_hidpp_response(resp) {
+        return None;
+    }
+    let dpi = u16::from_be_bytes([resp[5], resp[6]]);
+    (dpi > 0).then_some(dpi)
+}
+
+pub fn build_set_dpi(dev_idx: u8, feat_idx: u8, dpi: u16) -> [u8; 7] {
+    let [hi, lo] = dpi.to_be_bytes();
+    build_short_request(dev_idx, feat_idx, 0x03, [0x00, hi, lo])
+}
+
+pub fn dedup_g703(
+    wired: Option<BatteryDevice>,
+    receiver: Option<BatteryDevice>,
+) -> Option<BatteryDevice> {
+    let mut chosen = wired.or(receiver)?;
+    chosen.id = "g703".to_string();
+    chosen.name = "G703 LIGHTSPEED".to_string();
+    chosen.kind = DeviceKind::Mouse;
+    chosen.is_bluetooth = false;
+    Some(chosen)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{DeviceKind, DpiState};
+
+    #[test]
+    fn feature_index_request_and_response() {
+        let req = build_get_feature_index(0xFF, FEAT_UNIFIED_BATTERY);
+        assert_eq!(req, [0x10, 0xFF, 0x00, 0x0A, 0x10, 0x04, 0x00]);
+        assert_eq!(
+            parse_feature_index(&[0x11, 0xFF, 0x00, 0x0A, 0x07, 0x00, 0x00]),
+            Some(0x07)
+        );
+        assert_eq!(
+            parse_feature_index(&[0x11, 0xFF, 0x00, 0x0A, 0x00, 0x00, 0x00]),
+            None
+        );
+        assert_eq!(
+            parse_feature_index(&[0x10, 0x01, 0x8F, 0x00, 0x0A, 0x09, 0x00]),
+            None
+        );
+        assert_eq!(
+            parse_feature_index(&[0x11, 0xFF, 0xFF, 0x00, 0x0A, 0x02, 0x00]),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_unified_battery_charging_full_and_discharging() {
+        assert_eq!(
+            parse_unified_battery(&[0x11, 0xFF, 0x07, 0x1A, 84, 0x00, 0x01]),
+            Some(HidppBattery {
+                percent: 84,
+                power: PowerState::Charging,
+            })
+        );
+        assert_eq!(
+            parse_unified_battery(&[0x11, 0xFF, 0x07, 0x1A, 100, 0x00, 0x03]),
+            Some(HidppBattery {
+                percent: 100,
+                power: PowerState::Full,
+            })
+        );
+        assert_eq!(
+            parse_unified_battery(&[0x11, 0x01, 0x07, 0x1A, 42, 0x00, 0x00]),
+            Some(HidppBattery {
+                percent: 42,
+                power: PowerState::Discharging,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_battery_status_and_voltage_fallbacks() {
+        assert_eq!(
+            parse_battery_status(&[0x10, 0x01, 0x05, 0x0A, 65, 60, 0x00]),
+            Some(HidppBattery {
+                percent: 65,
+                power: PowerState::Discharging,
+            })
+        );
+        assert_eq!(
+            parse_battery_status(&[0x10, 0xFF, 0x05, 0x0A, 99, 100, 0x03]),
+            Some(HidppBattery {
+                percent: 99,
+                power: PowerState::Full,
+            })
+        );
+        // 4100 mV (0x1004) + charging bit (0x80)
+        let chg = parse_battery_voltage(&[0x10, 0xFF, 0x06, 0x0A, 0x10, 0x04, 0x80]).unwrap();
+        assert_eq!(chg.power, PowerState::Charging);
+        assert!(chg.percent >= 80 && chg.percent <= 99);
+        // 3750 mV (0x0EA6), discharging
+        let dis = parse_battery_voltage(&[0x10, 0x01, 0x06, 0x0A, 0x0E, 0xA6, 0x00]).unwrap();
+        assert_eq!(dis.power, PowerState::Discharging);
+        assert!(dis.percent >= 20 && dis.percent <= 60);
+    }
+
+    #[test]
+    fn dpi_get_and_set_packets() {
+        assert_eq!(build_get_dpi(0xFF, 0x09), [0x10, 0xFF, 0x09, 0x2A, 0x00, 0x00, 0x00]);
+        assert_eq!(
+            build_set_dpi(0xFF, 0x09, 1600),
+            [0x10, 0xFF, 0x09, 0x3A, 0x00, 0x06, 0x40]
+        );
+        assert_eq!(
+            parse_current_dpi(&[0x11, 0xFF, 0x09, 0x2A, 0x00, 0x06, 0x40, 0x00]),
+            Some(1600)
+        );
+    }
+
+    #[test]
+    fn dedup_g703_prefers_wired_and_falls_back_to_receiver() {
+        let wired = BatteryDevice {
+            id: "raw-wired".into(),
+            name: "raw".into(),
+            kind: DeviceKind::Mouse,
+            percent: Some(84),
+            power: PowerState::Charging,
+            dpi: Some(DpiState {
+                current: 1600,
+                presets: vec![800, 1600, 3200],
+            }),
+            is_bluetooth: false,
+        };
+        let receiver = BatteryDevice {
+            id: "raw-rx".into(),
+            name: "raw".into(),
+            kind: DeviceKind::Mouse,
+            percent: Some(80),
+            power: PowerState::Sleep,
+            dpi: None,
+            is_bluetooth: false,
+        };
+
+        let merged = dedup_g703(Some(wired), Some(receiver.clone())).unwrap();
+        assert_eq!(merged.id, "g703");
+        assert_eq!(merged.name, "G703 LIGHTSPEED");
+        assert_eq!(merged.percent, Some(84));
+        assert_eq!(merged.power, PowerState::Charging);
+
+        let fallback = dedup_g703(None, Some(receiver)).unwrap();
+        assert_eq!(fallback.id, "g703");
+        assert_eq!(fallback.name, "G703 LIGHTSPEED");
+        assert_eq!(fallback.percent, Some(80));
+        assert_eq!(fallback.power, PowerState::Sleep);
+    }
+}
