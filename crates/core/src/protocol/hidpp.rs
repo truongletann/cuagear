@@ -1,4 +1,4 @@
-use crate::model::{BatteryDevice, DeviceKind, PowerState};
+use crate::model::{BatteryDevice, DeviceKind, G703LedMode, PowerState};
 
 pub const VID_LOGITECH: u16 = 0x046D;
 pub const PID_G703_WIRED: u16 = 0xC090;
@@ -10,6 +10,7 @@ pub const FEAT_UNIFIED_BATTERY: u16 = 0x1004;
 pub const FEAT_BATTERY_STATUS: u16 = 0x1000;
 pub const FEAT_BATTERY_VOLTAGE: u16 = 0x1001;
 pub const FEAT_ADJUSTABLE_DPI: u16 = 0x2201;
+pub const FEAT_RGB_EFFECTS: u16 = 0x8071;
 pub const SW_ID: u8 = 0x0A;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +39,75 @@ pub fn build_short_request(dev_idx: u8, feat_idx: u8, func_id: u8, params: [u8; 
         params[1],
         params[2],
     ]
+}
+
+pub fn build_long_request(dev_idx: u8, feat_idx: u8, func_id: u8, params: [u8; 16]) -> [u8; 20] {
+    let mut pkt = [0u8; 20];
+    pkt[0] = REPORT_LONG;
+    pkt[1] = dev_idx;
+    pkt[2] = feat_idx;
+    pkt[3] = ((func_id & 0x0F) << 4) | (SW_ID & 0x0F);
+    pkt[4..20].copy_from_slice(&params);
+    pkt
+}
+
+/// Tạo gói HID++ 2.0 `0x8071` (`RGB Effects`, func 0x01 `manageClusterEffect`) cho 1 vùng LED (0 = con lăn, 1 = logo G).
+pub fn build_rgb_0x8071_set_zone(
+    dev_idx: u8,
+    feat_idx: u8,
+    zone: u8,
+    mode: G703LedMode,
+) -> [u8; 20] {
+    let mut p = [0u8; 16];
+    p[0] = zone;
+    match mode {
+        G703LedMode::Off => {
+            p[1] = 0x00;
+            p[12] = 0x01;
+        }
+        G703LedMode::Fixed(r, g, b) => {
+            p[1] = 0x01;
+            p[2] = r;
+            p[3] = g;
+            p[4] = b;
+            p[5] = 0x02;
+            p[12] = 0x01;
+        }
+        G703LedMode::Breathing(r, g, b) => {
+            p[1] = 0x02;
+            p[2] = r;
+            p[3] = g;
+            p[4] = b;
+            // Chu kỳ ~4000ms (0x0FA0), độ sáng 100% (0x64)
+            p[5] = 0x0F;
+            p[6] = 0xA0;
+            p[8] = 0x64;
+            p[12] = 0x01;
+        }
+        G703LedMode::Cycle => {
+            p[1] = 0x03;
+            // Chu kỳ ~8000ms (0x1F40), độ sáng 100% (0x64)
+            p[7] = 0x1F;
+            p[8] = 0x40;
+            p[9] = 0x64;
+            p[12] = 0x01;
+        }
+        G703LedMode::Battery => {
+            // Caller nên resolve_for_battery trước; fallback xanh lá
+            p[1] = 0x01;
+            p[2] = 34;
+            p[3] = 197;
+            p[4] = 94;
+            p[5] = 0x02;
+            p[12] = 0x01;
+        }
+    }
+    build_long_request(dev_idx, feat_idx, 0x01, p)
+}
+
+/// Tạo gói `0x8071` func 0x07/0x08 giữ quyền điều khiển LED phần mềm (`sw_on = true`) hoặc nhả về onboard.
+pub fn build_rgb_0x8071_sw_control(dev_idx: u8, feat_idx: u8, sw_on: bool) -> [u8; 7] {
+    build_short_request(dev_idx, feat_idx, 0x08, [0x01, if sw_on { 0x01 } else { 0x00 }, 0x00])
 }
 
 pub fn build_get_feature_index(dev_idx: u8, feature_id: u16) -> [u8; 7] {
@@ -255,6 +325,37 @@ mod tests {
         assert_eq!(
             parse_current_dpi(&[0x11, 0xFF, 0x09, 0x2A, 0x00, 0x06, 0x40, 0x00]),
             Some(1600)
+        );
+    }
+
+    #[test]
+    fn rgb_0x8071_packets_and_battery_mode_resolution() {
+        let off = build_rgb_0x8071_set_zone(0x01, 0x07, 1, G703LedMode::Off);
+        assert_eq!(off[0..6], [0x11, 0x01, 0x07, 0x1A, 0x01, 0x00]);
+        assert_eq!(off[16], 0x01);
+
+        let fixed = build_rgb_0x8071_set_zone(0x01, 0x07, 0, G703LedMode::Fixed(0x25, 0x63, 0xEB));
+        assert_eq!(fixed[0..9], [0x11, 0x01, 0x07, 0x1A, 0x00, 0x01, 0x25, 0x63, 0xEB]);
+        assert_eq!(fixed[16], 0x01);
+
+        let cycle = build_rgb_0x8071_set_zone(0x01, 0x07, 1, G703LedMode::Cycle);
+        assert_eq!(cycle[5], 0x03);
+        assert_eq!(cycle[13], 0x64);
+
+        assert_eq!(G703LedMode::parse("off"), Some(G703LedMode::Off));
+        assert_eq!(G703LedMode::parse("cycle"), Some(G703LedMode::Cycle));
+        assert_eq!(G703LedMode::parse("battery"), Some(G703LedMode::Battery));
+        assert_eq!(
+            G703LedMode::parse("#2563EB"),
+            Some(G703LedMode::Fixed(0x25, 0x63, 0xEB))
+        );
+        assert_eq!(
+            G703LedMode::Battery.resolve_for_battery(Some(15)),
+            G703LedMode::Fixed(239, 68, 68)
+        );
+        assert_eq!(
+            G703LedMode::Battery.resolve_for_battery(Some(80)),
+            G703LedMode::Fixed(34, 197, 94)
         );
     }
 

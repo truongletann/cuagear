@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::ptr::null_mut;
 
-use cuagear_core::model::{BatteryDevice, DeviceKind, DpiState, PowerState};
+use cuagear_core::model::{BatteryDevice, DeviceKind, DpiState, G703LedMode, PowerState};
 use cuagear_core::protocol::{hidpp, monsgeek};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
@@ -344,6 +344,50 @@ fn hidpp_exchange(
     None
 }
 
+fn hidpp_exchange_long(
+    h_long: HANDLE,
+    h_short: HANDLE,
+    req: [u8; 20],
+    timeout_ms: u32,
+) -> Option<Vec<u8>> {
+    hid_write_overlapped(h_long, &req, timeout_ms).ok()?;
+    let expected_dev = req[1];
+    let expected_feat = req[2];
+    let expected_fn_sw = req[3];
+
+    let mut long_buf = [0u8; 20];
+    let mut short_buf = [0u8; 7];
+    for _ in 0..4 {
+        let mut saw_any = false;
+        if let Some(n) = hid_read_overlapped(h_long, &mut long_buf, timeout_ms) {
+            saw_any = true;
+            if n >= 7
+                && (long_buf[1] == expected_dev || expected_dev == 0xFF)
+                && (long_buf[2] == expected_feat && long_buf[3] == expected_fn_sw
+                    || long_buf[2] == 0x8F
+                    || long_buf[2] == 0xFF)
+            {
+                return Some(long_buf[..n].to_vec());
+            }
+        }
+        if let Some(n) = hid_read_overlapped(h_short, &mut short_buf, timeout_ms / 2) {
+            saw_any = true;
+            if n >= 7
+                && (short_buf[1] == expected_dev || expected_dev == 0xFF)
+                && (short_buf[2] == expected_feat && short_buf[3] == expected_fn_sw
+                    || short_buf[2] == 0x8F
+                    || short_buf[2] == 0xFF)
+            {
+                return Some(short_buf[..n].to_vec());
+            }
+        }
+        if !saw_any {
+            break;
+        }
+    }
+    None
+}
+
 fn query_g703_on_pid(
     all: &[HidDeviceInfo],
     pid: u16,
@@ -532,6 +576,77 @@ pub fn set_g703_dpi(dpi: u16) -> Result<(), String> {
     Err("không đổi được DPI G703 (chuột đang ngủ hoặc chưa kết nối)".into())
 }
 
+pub fn set_g703_led(
+    mode: G703LedMode,
+    battery_pct: Option<u8>,
+    debug: bool,
+) -> Result<(), String> {
+    let resolved = mode.resolve_for_battery(battery_pct);
+    let all = enumerate_hid();
+    for &(pid, dev_idx) in &[
+        (hidpp::PID_G703_WIRED, 0xFFu8),
+        (hidpp::PID_G703_RECEIVER, 0x01u8),
+    ] {
+        let Some(short_dev) = all.iter().find(|d| {
+            d.vid == hidpp::VID_LOGITECH
+                && d.pid == pid
+                && d.usage_page == hidpp::USAGE_PAGE_HIDPP
+                && d.usage == 0x0001
+        }) else {
+            continue;
+        };
+        let Some(long_dev) = all.iter().find(|d| {
+            d.vid == hidpp::VID_LOGITECH
+                && d.pid == pid
+                && d.usage_page == hidpp::USAGE_PAGE_HIDPP
+                && d.usage == 0x0002
+        }) else {
+            continue;
+        };
+        let Ok(h_short) = open_rw(&short_dev.path, true) else {
+            continue;
+        };
+        let Ok(h_long) = open_rw(&long_dev.path, true) else {
+            continue;
+        };
+
+        let Some(resp) = hidpp_exchange(
+            h_short.0,
+            Some(h_long.0),
+            hidpp::build_get_feature_index(dev_idx, hidpp::FEAT_RGB_EFFECTS),
+            200,
+        ) else {
+            continue;
+        };
+        let Some(fidx) = hidpp::parse_feature_index(&resp) else {
+            continue;
+        };
+
+        // Bật kiểm soát LED phần mềm (best-effort) rồi áp dụng cho cả 2 vùng: 0 = con lăn, 1 = logo G.
+        let _ = hidpp_exchange(
+            h_short.0,
+            Some(h_long.0),
+            hidpp::build_rgb_0x8071_sw_control(dev_idx, fidx, true),
+            160,
+        );
+        let mut any_ok = false;
+        for zone in [0u8, 1u8] {
+            let pkt = hidpp::build_rgb_0x8071_set_zone(dev_idx, fidx, zone, resolved);
+            let r = hidpp_exchange_long(h_long.0, h_short.0, pkt, 200);
+            if debug {
+                eprintln!("[hidpp-rgb pid={pid:04X}] zone={zone} mode={resolved:?} resp={r:02X?}");
+            }
+            if r.is_some() {
+                any_ok = true;
+            }
+        }
+        if any_ok {
+            return Ok(());
+        }
+    }
+    Err("không chỉnh được LED G703 (chuột đang ngủ hoặc chưa kết nối)".into())
+}
+
 fn send_monsgeek_feature(
     h: HANDLE,
     req: [u8; monsgeek::FEATURE_REPORT_LEN],
@@ -615,6 +730,70 @@ pub fn poll_monsgeek_m1w(cached_pct: Option<u8>, debug: bool) -> Option<BatteryD
     }
 }
 
+fn probe_g703_rgb(all: &[HidDeviceInfo]) -> String {
+    let mut out = String::new();
+    for &(pid, dev_idx) in &[
+        (hidpp::PID_G703_WIRED, 0xFFu8),
+        (hidpp::PID_G703_RECEIVER, 0x01u8),
+    ] {
+        let Some(short_dev) = all.iter().find(|d| {
+            d.vid == hidpp::VID_LOGITECH
+                && d.pid == pid
+                && d.usage_page == hidpp::USAGE_PAGE_HIDPP
+                && d.usage == 0x0001
+        }) else {
+            continue;
+        };
+        let long_dev = all.iter().find(|d| {
+            d.vid == hidpp::VID_LOGITECH
+                && d.pid == pid
+                && d.usage_page == hidpp::USAGE_PAGE_HIDPP
+                && d.usage == 0x0002
+        });
+        let Ok(h_short) = open_rw(&short_dev.path, true) else {
+            continue;
+        };
+        let h_long = long_dev.and_then(|d| open_rw(&d.path, true).ok());
+        let hl = h_long.as_ref().map(|h| h.0);
+
+        for &(name, fid) in &[
+            ("0x8070 ColorLED", 0x8070u16),
+            ("0x8071 RGBEffects", 0x8071u16),
+            ("0x8060 ReportRate", 0x8060u16),
+        ] {
+            if let Some(resp) =
+                hidpp_exchange(h_short.0, hl, hidpp::build_get_feature_index(dev_idx, fid), 200)
+            {
+                out.push_str(&format!("  [pid={pid:04X}] {name} idx: {resp:02X?}\n"));
+                if let Some(fidx) = hidpp::parse_feature_index(&resp) {
+                    if let Some(info) = hidpp_exchange(
+                        h_short.0,
+                        hl,
+                        hidpp::build_short_request(dev_idx, fidx, 0x00, [0, 0, 0]),
+                        200,
+                    ) {
+                        out.push_str(&format!("    func0 (info/count): {info:02X?}\n"));
+                    }
+                    if fid == 0x8070 || fid == 0x8071 {
+                        for z in 0u8..3 {
+                            if let Some(zi) = hidpp_exchange(
+                                h_short.0,
+                                hl,
+                                hidpp::build_short_request(dev_idx, fidx, 0x01, [z, 0, 0]),
+                                200,
+                            ) {
+                                out.push_str(&format!("    func1 zone {z}: {zi:02X?}\n"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        break;
+    }
+    out
+}
+
 pub fn probe_raw_hid() -> String {
     let all = enumerate_hid();
     let mut out = String::new();
@@ -633,6 +812,7 @@ pub fn probe_raw_hid() -> String {
         Some(g) => out.push_str(&format!("  {g:?}\n")),
         None => out.push_str("  (không tìm thấy G703)\n"),
     }
+    out.push_str(&probe_g703_rgb(&all));
 
     out.push_str("\n=== MonsGeek M1W Live Query (3151:4011) ===\n");
     match query_monsgeek_raw(&all) {

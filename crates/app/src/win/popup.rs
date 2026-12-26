@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cuagear_core::model::{AudioEndpoint, BatteryDevice, DeviceKind, PowerState};
+use cuagear_core::model::{AudioEndpoint, BatteryDevice, DeviceKind, G703LedMode, PowerState};
 use cuagear_core::tray_summary::BatteryTier;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_SIZE_U, D2D1_COLOR_F};
@@ -44,7 +44,7 @@ use crate::state::{AppController, AppSnapshot, WorkerCmd};
 
 const POPUP_CLASS: &str = "CuagearPopupWnd";
 pub const POPUP_WIDTH_DIP: f32 = 348.0;
-const MAX_HEIGHT_DIP: f32 = 420.0;
+const MAX_HEIGHT_DIP: f32 = 456.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopupAction {
@@ -52,6 +52,7 @@ pub enum PopupAction {
     Refresh,
     ToggleTrayPin(String),
     SetG703Dpi(u16),
+    SetG703Led(G703LedMode),
     ToggleBtDevice {
         address: u64,
         name: String,
@@ -75,6 +76,7 @@ pub struct DeviceRowLayout {
     pub y: f32,
     pub card_bottom: f32,
     pub dpi_track: Option<(f32, f32, f32, f32)>,
+    pub led_row_y: Option<f32>,
     pub airpods_row_y: Option<f32>,
     pub device: BatteryDevice,
     pub has_bt_btn: bool,
@@ -196,8 +198,11 @@ pub fn compute_layout(snapshot: &AppSnapshot, width: f32) -> Layout {
 
     for (dev, bt_info) in render_devices {
         let has_dpi = dev.dpi.is_some();
+        let has_led = dev.id == "g703" && has_dpi;
         let has_airpods = dev.airpods.is_some();
-        let card_h = if has_dpi {
+        let card_h = if has_dpi && has_led {
+            base_card_h + 60.0
+        } else if has_dpi {
             base_card_h + 32.0
         } else if has_airpods {
             base_card_h + 26.0
@@ -270,10 +275,73 @@ pub fn compute_layout(snapshot: &AppSnapshot, width: f32) -> Layout {
             None
         };
 
+        let led_row_y = if has_led {
+            let ly = card_top + base_card_h + 28.0;
+            let active_led = snapshot
+                .config
+                .g703_led
+                .as_deref()
+                .and_then(G703LedMode::parse);
+            let mut x = pad + 44.0;
+            let row_h = 20.0;
+
+            // Nút Tắt
+            hits.push(HitRegion {
+                rect: (x, ly, x + 30.0, ly + row_h),
+                action: PopupAction::SetG703Led(G703LedMode::Off),
+                label: "Tắt".into(),
+                active: active_led == Some(G703LedMode::Off),
+            });
+            x += 36.0;
+
+            // 6 chấm màu nhanh (Fixed RGB)
+            let swatches: [(u8, u8, u8); 6] = [
+                (255, 255, 255), // Trắng
+                (37, 99, 235),   // Xanh dương
+                (147, 51, 234),  // Tím
+                (239, 68, 68),   // Đỏ
+                (34, 197, 94),   // Xanh lá
+                (249, 115, 22),  // Cam
+            ];
+            for (r, g, b) in swatches {
+                let mode = G703LedMode::Fixed(r, g, b);
+                hits.push(HitRegion {
+                    rect: (x, ly + 1.0, x + 18.0, ly + 19.0),
+                    action: PopupAction::SetG703Led(mode),
+                    label: String::new(),
+                    active: active_led == Some(mode),
+                });
+                x += 23.0;
+            }
+            x += 2.0;
+
+            // Cycle (Đổi màu liên tục)
+            hits.push(HitRegion {
+                rect: (x, ly, x + 42.0, ly + row_h),
+                action: PopupAction::SetG703Led(G703LedMode::Cycle),
+                label: "Cycle".into(),
+                active: active_led == Some(G703LedMode::Cycle),
+            });
+            x += 47.0;
+
+            // Pin (Tự đổi màu theo % pin)
+            hits.push(HitRegion {
+                rect: (x, ly, width - pad - 10.0, ly + row_h),
+                action: PopupAction::SetG703Led(G703LedMode::Battery),
+                label: "Pin".into(),
+                active: active_led == Some(G703LedMode::Battery),
+            });
+
+            Some(ly)
+        } else {
+            None
+        };
+
         device_rows.push(DeviceRowLayout {
             y: card_top,
             card_bottom,
             dpi_track,
+            led_row_y,
             airpods_row_y,
             device: dev,
             has_bt_btn,
@@ -1166,6 +1234,22 @@ impl PopupInner {
                     };
                     rt.FillRoundedRectangle(&tr_rr, &br_track);
                 }
+
+                // LED row label inside G703 card
+                if let Some(ly) = row.led_row_y {
+                    draw_text(
+                        "LED",
+                        &self.fmt_tiny,
+                        D2D_RECT_F {
+                            left: 24.0,
+                            top: ly,
+                            right: 54.0,
+                            bottom: ly + 20.0,
+                        },
+                        &br_muted,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                    );
+                }
             }
 
             // Audio section header & grouped container card
@@ -1274,6 +1358,61 @@ impl PopupInner {
                             if hit.active { &br_accent } else { &br_muted },
                             DWRITE_TEXT_ALIGNMENT_CENTER,
                         );
+                    }
+                    PopupAction::SetG703Led(mode) => {
+                        if let G703LedMode::Fixed(cr, cg, cb) = mode {
+                            let radius = (b - t) / 2.0;
+                            let outer = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F { left: l, top: t, right: r, bottom: b },
+                                radiusX: radius,
+                                radiusY: radius,
+                            };
+                            if hit.active {
+                                rt.DrawRoundedRectangle(&outer, &br_accent, 2.0, None);
+                            } else if hovered {
+                                rt.DrawRoundedRectangle(&outer, &br_muted, 1.4, None);
+                            } else {
+                                rt.DrawRoundedRectangle(&outer, &br_border, 1.0, None);
+                            }
+                            let inset = if hit.active { 3.0 } else { 2.0 };
+                            let inner = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: l + inset,
+                                    top: t + inset,
+                                    right: r - inset,
+                                    bottom: b - inset,
+                                },
+                                radiusX: (radius - inset).max(2.0),
+                                radiusY: (radius - inset).max(2.0),
+                            };
+                            if let Ok(br_sw) = rt.CreateSolidColorBrush(&rgba(*cr, *cg, *cb, 1.0), None) {
+                                rt.FillRoundedRectangle(&inner, &br_sw);
+                            }
+                        } else {
+                            let rr = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F { left: l, top: t, right: r, bottom: b },
+                                radiusX: 6.0,
+                                radiusY: 6.0,
+                            };
+                            let bg = if hit.active {
+                                &br_accent_soft
+                            } else if hovered {
+                                &br_hover
+                            } else {
+                                &br_track
+                            };
+                            rt.FillRoundedRectangle(&rr, bg);
+                            if hit.active {
+                                rt.DrawRoundedRectangle(&rr, &br_accent_border, 1.0, None);
+                            }
+                            draw_text(
+                                &hit.label,
+                                &self.fmt_tiny,
+                                rr.rect,
+                                if hit.active { &br_accent } else { &br_muted },
+                                DWRITE_TEXT_ALIGNMENT_CENTER,
+                            );
+                        }
                     }
                     PopupAction::ToggleBtDevice { .. } => {
                         let rr = D2D1_ROUNDED_RECT {
@@ -1438,6 +1577,7 @@ impl PopupInner {
             PopupAction::Refresh => WorkerCmd::RefreshNow,
             PopupAction::ToggleTrayPin(id) => WorkerCmd::ToggleTrayPin(id.clone()),
             PopupAction::SetG703Dpi(d) => WorkerCmd::SetG703Dpi(*d),
+            PopupAction::SetG703Led(m) => WorkerCmd::SetG703Led(*m),
             PopupAction::ToggleBtDevice {
                 address,
                 name,
@@ -1757,7 +1897,7 @@ mod tests {
             ..Default::default()
         };
         let layout = compute_layout(&snap, POPUP_WIDTH_DIP);
-        assert!(layout.height <= 420.0);
+        assert!(layout.height <= MAX_HEIGHT_DIP);
         let dpi_hits: Vec<u16> = layout
             .hits
             .iter()
@@ -1767,6 +1907,19 @@ mod tests {
             })
             .collect();
         assert_eq!(dpi_hits, vec![800, 1600, 3200]);
+
+        let led_hits: Vec<G703LedMode> = layout
+            .hits
+            .iter()
+            .filter_map(|h| match h.action {
+                PopupAction::SetG703Led(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert!(led_hits.contains(&G703LedMode::Off));
+        assert!(led_hits.contains(&G703LedMode::Cycle));
+        assert!(led_hits.contains(&G703LedMode::Battery));
+        assert!(led_hits.contains(&G703LedMode::Fixed(37, 99, 235)));
     }
 
     #[test]

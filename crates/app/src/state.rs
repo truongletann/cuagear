@@ -5,7 +5,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use cuagear_core::alerts::{AlertEngine, AlertEvent};
 use cuagear_core::config::{self, Config, UiState};
-use cuagear_core::model::{AudioEndpoint, BatteryDevice, BluetoothDevice, DeviceKind, PowerState};
+use cuagear_core::model::{
+    AudioEndpoint, BatteryDevice, BluetoothDevice, DeviceKind, G703LedMode, PowerState,
+};
 use cuagear_core::protocol::apple_ble::{self, AirPodsReading};
 use cuagear_core::tray_summary::{self, TraySummary};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -51,6 +53,7 @@ pub enum WorkerCmd {
     RefreshAudioOnly,
     AirPodsBleReading(AirPodsReading),
     SetG703Dpi(u16),
+    SetG703Led(G703LedMode),
     SetBtRadio(bool),
     ToggleBtDevice {
         address: u64,
@@ -175,6 +178,8 @@ impl AppController {
             let mut alert_engine = AlertEngine::new();
             let mut cached_pct: HashMap<String, u8> = HashMap::new();
             let mut last_airpods: Option<(AirPodsReading, Instant)> = None;
+            let mut last_applied_g703_led: Option<G703LedMode> = None;
+            let mut g703_was_sleeping = true;
 
             let _ble_watcher = bluetooth::start_airpods_ble_watcher(
                 Arc::new(move |reading| {
@@ -196,6 +201,8 @@ impl AppController {
                 &mut alert_engine,
                 &mut cached_pct,
                 &last_airpods,
+                &mut last_applied_g703_led,
+                &mut g703_was_sleeping,
                 debug,
             );
             let mut next_full_poll = Instant::now()
@@ -220,6 +227,8 @@ impl AppController {
                             &mut alert_engine,
                             &mut cached_pct,
                             &last_airpods,
+                            &mut last_applied_g703_led,
+                            &mut g703_was_sleeping,
                             debug,
                         );
                         next_full_poll = Instant::now()
@@ -273,6 +282,8 @@ impl AppController {
                             &mut alert_engine,
                             &mut cached_pct,
                             &last_airpods,
+                            &mut last_applied_g703_led,
+                            &mut g703_was_sleeping,
                             debug,
                         );
                         next_full_poll = Instant::now()
@@ -280,6 +291,30 @@ impl AppController {
                                 effective_config(&base_cfg, &ui_state, hfp_paused_for_session)
                                     .poll_interval_secs,
                             );
+                    }
+                    Ok(WorkerCmd::SetG703Led(mode)) => {
+                        ui_state.g703_led = Some(mode.to_config_string());
+                        save_ui_state(&ui_state);
+                        let cur_pct = cached_pct.get("g703").copied();
+                        let resolved = mode.resolve_for_battery(cur_pct);
+                        match hid::set_g703_led(mode, cur_pct, debug) {
+                            Ok(()) => {
+                                last_applied_g703_led = Some(resolved);
+                                g703_was_sleeping = false;
+                            }
+                            Err(e) => {
+                                last_applied_g703_led = None;
+                                if debug {
+                                    eprintln!("[worker] SetG703Led({mode:?}) lỗi: {e}");
+                                }
+                            }
+                        }
+                        let eff = effective_config(&base_cfg, &ui_state, hfp_paused_for_session);
+                        if let Ok(mut snap) = ctrl_bg.snapshot.lock() {
+                            snap.config = eff;
+                            snap.ui_state = ui_state.clone();
+                        }
+                        post_ui(hwnd_raw, WM_APP_REFRESH);
                     }
                     Ok(WorkerCmd::SetBtRadio(on)) => {
                         if let Err(e) = bluetooth::set_radio_enabled(on)
@@ -299,6 +334,8 @@ impl AppController {
                             &mut alert_engine,
                             &mut cached_pct,
                             &last_airpods,
+                            &mut last_applied_g703_led,
+                            &mut g703_was_sleeping,
                             debug,
                         );
                         next_full_poll = Instant::now()
@@ -657,7 +694,7 @@ fn apply_airpods_update(
             eff.low_battery_pct,
             eff.tray_device.as_deref(),
         );
-        new_alerts = alert_engine.evaluate(&snap.devices, eff.low_battery_pct);
+        new_alerts = alert_engine.evaluate_levels(&snap.devices, &eff.low_battery_levels);
     }
     post_ui(hwnd_raw, WM_APP_REFRESH);
     if !new_alerts.is_empty() {
@@ -680,6 +717,8 @@ fn run_full_refresh(
     alert_engine: &mut AlertEngine,
     cached_pct: &mut HashMap<String, u8>,
     last_airpods: &Option<(AirPodsReading, Instant)>,
+    last_applied_g703_led: &mut Option<G703LedMode>,
+    g703_was_sleeping: &mut bool,
     debug: bool,
 ) {
     maybe_reload_config(base_cfg, cfg_mtime);
@@ -693,6 +732,22 @@ fn run_full_refresh(
     ) {
         if let Some(p) = g703.percent {
             cached_pct.insert(g703.id.clone(), p);
+        }
+        let awake = !matches!(g703.power, PowerState::Sleep | PowerState::Disconnected);
+        if awake {
+            if let Some(led_str) = eff.g703_led.as_deref()
+                && let Some(mode) = G703LedMode::parse(led_str)
+            {
+                let resolved = mode.resolve_for_battery(g703.percent);
+                if (*g703_was_sleeping || *last_applied_g703_led != Some(resolved))
+                    && hid::set_g703_led(mode, g703.percent, debug).is_ok()
+                {
+                    *last_applied_g703_led = Some(resolved);
+                }
+            }
+            *g703_was_sleeping = false;
+        } else {
+            *g703_was_sleeping = true;
         }
         devices.push(g703);
     }
@@ -724,7 +779,7 @@ fn run_full_refresh(
         eff.low_battery_pct,
         eff.tray_device.as_deref(),
     );
-    let new_alerts = alert_engine.evaluate(&devices, eff.low_battery_pct);
+    let new_alerts = alert_engine.evaluate_levels(&devices, &eff.low_battery_levels);
 
     if debug {
         eprintln!(
@@ -766,6 +821,7 @@ mod tests {
             hfp_guard: Some(false),
             preferred_mic: None,
             tray_device: None,
+            g703_led: None,
         };
         let eff = merge_config_with_state(&base, &st);
         assert_eq!(eff.low_battery_pct, 15);
@@ -778,6 +834,7 @@ mod tests {
             hfp_guard: Some(true),
             preferred_mic: Some("LCS USB Audio".into()),
             tray_device: None,
+            g703_led: None,
         };
         let mut paused = false;
         let hfp_ep = AudioEndpoint {

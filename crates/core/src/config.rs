@@ -1,12 +1,14 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub low_battery_pct: u8,
+    pub low_battery_levels: Vec<u8>,
     pub poll_interval_secs: u64,
     pub hfp_guard: bool,
     pub preferred_mic: String,
     pub preferred_outputs: Vec<String>,
     pub hidden_audio: Vec<String>,
     pub g703_dpi_presets: Vec<u16>,
+    pub g703_led: Option<String>,
     pub osd_capslock: bool,
     pub tray_device: Option<String>,
     pub airpods_min_rssi: i16,
@@ -16,12 +18,14 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             low_battery_pct: 20,
+            low_battery_levels: vec![20, 10, 5],
             poll_interval_secs: 60,
             hfp_guard: true,
             preferred_mic: "LCS USB Audio".to_string(),
             preferred_outputs: vec!["SMSL USB DAC".to_string()],
             hidden_audio: Vec::new(),
             g703_dpi_presets: vec![800, 1600, 3200],
+            g703_led: None,
             osd_capslock: true,
             tray_device: None,
             airpods_min_rssi: -70,
@@ -35,14 +39,16 @@ pub struct UiState {
     pub preferred_mic: Option<String>,
     /// `None` = dùng theo config.toml; `Some("")` = tự động (thấp nhất); `Some(id)` = ghim thiết bị đó lên khay.
     pub tray_device: Option<String>,
+    /// Chế độ màu LED Logitech G703 ("off", "#RRGGBB", "breath:#RRGGBB", "cycle", "battery").
+    pub g703_led: Option<String>,
 }
 
 pub fn default_config_template() -> &'static str {
-    r#"# Cấu hình cuagear (%APPDATA%\cuagear\config.toml)
+    r##"# Cấu hình cuagear (%APPDATA%\cuagear\config.toml)
 # File này chỉ đọc; các thao tác bật/tắt nhanh trên popup được lưu riêng ở state.toml.
 
-# Ngưỡng báo pin yếu (%) — nằm trong khoảng 5..50
-low_battery_pct = 20
+# Các mốc cảnh báo pin yếu (%) — sắp xếp giảm dần, vd [20, 10, 5]
+low_battery_levels = [20, 10, 5]
 
 # Chu kỳ đọc pin nền cho thiết bị không dây (giây) — nằm trong khoảng 15..3600
 poll_interval_secs = 60
@@ -62,6 +68,9 @@ hidden_audio = []
 # Các mức DPI nhanh cho Logitech G703
 g703_dpi_presets = [800, 1600, 3200]
 
+# Màu LED Logitech G703 ("off", "#2563EB", "cycle", "battery", hoặc "" = không can thiệp)
+g703_led = ""
+
 # Hiện thông báo nổi gọn (OSD) khi bật/tắt CapsLock
 osd_capslock = true
 
@@ -70,11 +79,13 @@ tray_device = ""
 
 # Ngưỡng RSSI tối thiểu để nhận pin BLE AirPods ở gần bàn (-95..-30 dBm)
 airpods_min_rssi = -70
-"#
+"##
 }
 
 pub fn parse_config(input: &str) -> Config {
     let mut cfg = Config::default();
+    let mut saw_levels = false;
+    let mut saw_single_low = false;
     for raw_line in input.lines() {
         let Some((key, val)) = parse_kv_line(raw_line) else {
             continue;
@@ -83,6 +94,23 @@ pub fn parse_config(input: &str) -> Config {
             "low_battery_pct" => {
                 if let Ok(n) = val.parse::<u16>() {
                     cfg.low_battery_pct = n.clamp(5, 50) as u8;
+                    saw_single_low = true;
+                }
+            }
+            "low_battery_levels" => {
+                if let Some(arr) = parse_u16_array(val) {
+                    let mut valid: Vec<u8> = arr
+                        .into_iter()
+                        .filter(|&v| v > 0)
+                        .map(|v| v.clamp(1, 95) as u8)
+                        .collect();
+                    valid.sort_unstable_by(|a, b| b.cmp(a));
+                    valid.dedup();
+                    if !valid.is_empty() {
+                        cfg.low_battery_pct = valid[0].clamp(5, 50);
+                        cfg.low_battery_levels = valid;
+                        saw_levels = true;
+                    }
                 }
             }
             "poll_interval_secs" => {
@@ -121,6 +149,12 @@ pub fn parse_config(input: &str) -> Config {
                     }
                 }
             }
+            "g703_led" => {
+                if let Some(s) = parse_string(val) {
+                    let trimmed = s.trim();
+                    cfg.g703_led = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                }
+            }
             "osd_capslock" => {
                 if let Some(b) = parse_bool(val) {
                     cfg.osd_capslock = b;
@@ -139,6 +173,9 @@ pub fn parse_config(input: &str) -> Config {
             }
             _ => {}
         }
+    }
+    if saw_single_low && !saw_levels {
+        cfg.low_battery_levels = vec![cfg.low_battery_pct];
     }
     cfg
 }
@@ -165,6 +202,11 @@ pub fn parse_ui_state(input: &str) -> UiState {
                     st.tray_device = Some(s);
                 }
             }
+            "g703_led" => {
+                if let Some(s) = parse_string(val) {
+                    st.g703_led = Some(s);
+                }
+            }
             _ => {}
         }
     }
@@ -182,6 +224,9 @@ pub fn serialize_ui_state(state: &UiState) -> String {
     if let Some(ref dev) = state.tray_device {
         out.push_str(&format!("tray_device = \"{}\"\n", escape_string(dev)));
     }
+    if let Some(ref led) = state.g703_led {
+        out.push_str(&format!("g703_led = \"{}\"\n", escape_string(led)));
+    }
     out
 }
 
@@ -196,6 +241,10 @@ pub fn merge(config: &Config, state: &UiState) -> Config {
     if let Some(ref dev) = state.tray_device {
         let trimmed = dev.trim();
         out.tray_device = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    if let Some(ref led) = state.g703_led {
+        let trimmed = led.trim();
+        out.g703_led = (!trimmed.is_empty()).then(|| trimmed.to_string());
     }
     out
 }
@@ -399,6 +448,7 @@ osd_capslock = maybe
             hfp_guard: Some(false),
             preferred_mic: Some("Mic \"Pro\" \\1".into()),
             tray_device: None,
+            g703_led: Some("#2563EB".into()),
         };
         let raw = serialize_ui_state(&st);
         let parsed = parse_ui_state(&raw);
@@ -407,11 +457,13 @@ osd_capslock = maybe
         let merged = merge(&Config::default(), &parsed);
         assert!(!merged.hfp_guard);
         assert_eq!(merged.preferred_mic, "Mic \"Pro\" \\1");
+        assert_eq!(merged.g703_led.as_deref(), Some("#2563EB"));
 
         let partial = UiState {
             hfp_guard: None,
             preferred_mic: Some("Desk Mic".into()),
             tray_device: None,
+            g703_led: None,
         };
         let merged2 = merge(&Config::default(), &partial);
         assert!(merged2.hfp_guard);
@@ -424,6 +476,7 @@ osd_capslock = maybe
             hfp_guard: Some(true),
             preferred_mic: None,
             tray_device: Some("g703".into()),
+            g703_led: None,
         };
         let raw = serialize_ui_state(&st);
         let parsed = parse_ui_state(&raw);
@@ -432,7 +485,9 @@ osd_capslock = maybe
         let merged = merge(&Config::default(), &parsed);
         assert_eq!(merged.tray_device.as_deref(), Some("g703"));
 
-        let from_cfg = parse_config("tray_device = \"monsgeek-m1w\"\n");
+        let from_cfg = parse_config("tray_device = \"monsgeek-m1w\"\nlow_battery_levels = [5, 20, 10, 10]\n");
         assert_eq!(from_cfg.tray_device.as_deref(), Some("monsgeek-m1w"));
+        assert_eq!(from_cfg.low_battery_levels, vec![20, 10, 5]);
+        assert_eq!(from_cfg.low_battery_pct, 20);
     }
 }

@@ -340,12 +340,24 @@ impl TrayIcon {
             AlertEvent::LowBattery {
                 device_name,
                 percent,
+                threshold,
+                critical,
                 ..
-            } => (
-                "Pin yếu — cuagear".to_string(),
-                format!("{device_name} còn {percent}%. Hãy cắm sạc."),
-                NIIF_WARNING,
-            ),
+            } => {
+                if *critical {
+                    (
+                        "Pin sắp cạn! — cuagear".to_string(),
+                        format!("{device_name} chỉ còn {percent}% (mốc {threshold}%). Hãy cắm sạc ngay!"),
+                        NIIF_WARNING,
+                    )
+                } else {
+                    (
+                        "Pin yếu — cuagear".to_string(),
+                        format!("{device_name} còn {percent}% (mốc {threshold}%). Hãy cắm sạc."),
+                        NIIF_WARNING,
+                    )
+                }
+            }
             AlertEvent::FullCharge { device_name, .. } => (
                 "Đã sạc đầy 100% — cuagear".to_string(),
                 format!("{device_name} đã đầy pin, có thể rút sạc."),
