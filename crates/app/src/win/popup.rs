@@ -4,12 +4,15 @@ use std::time::{Duration, Instant};
 
 use cuagear_core::model::{AudioEndpoint, BatteryDevice, DeviceKind, G703LedMode, PowerState};
 use cuagear_core::tray_summary::BatteryTier;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_SIZE_U, D2D1_COLOR_F};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D_SIZE_U, D2D1_COLOR_F, D2D1_GRADIENT_STOP,
+};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Factory,
+    ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -27,15 +30,14 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromPoint, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
     GetCursorPos, GetWindowLongPtrW, IDC_ARROW, IsWindowVisible, LoadCursorW, RegisterClassW,
     SW_HIDE, SW_SHOW, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_PAINT, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::PCWSTR;
 use windows_numerics::Vector2;
@@ -54,7 +56,7 @@ pub enum PopupAction {
     ToggleTrayPin(String),
     SetG703Dpi(u16),
     SetG703Led(G703LedMode),
-    PickG703CustomColor,
+    G703HueSpectrum,
     ToggleBtDevice {
         address: u64,
         name: String,
@@ -287,53 +289,47 @@ pub fn compute_layout(snapshot: &AppSnapshot, width: f32) -> Layout {
             let mut x = pad + 44.0;
             let row_h = 20.0;
 
-            // Nút Tắt
+            // Nút Tắt (58..88)
             hits.push(HitRegion {
                 rect: (x, ly, x + 30.0, ly + row_h),
                 action: PopupAction::SetG703Led(G703LedMode::Off),
                 label: "Tắt".into(),
                 active: active_led == Some(G703LedMode::Off),
             });
-            x += 36.0;
+            x += 35.0;
 
-            // 5 chấm màu nhanh + nút "+" mở bảng chọn màu bất kỳ (ChooseColorW)
-            let swatches: [(u8, u8, u8); 5] = [
-                (255, 255, 255), // Trắng
-                (0, 80, 255),    // Xanh dương
-                (160, 0, 255),   // Tím
-                (255, 0, 0),     // Đỏ
-                (0, 255, 0),     // Xanh lá
-            ];
-            for (r, g, b) in swatches {
-                let mode = G703LedMode::Fixed(r, g, b);
-                hits.push(HitRegion {
-                    rect: (x, ly + 1.0, x + 18.0, ly + 19.0),
-                    action: PopupAction::SetG703Led(mode),
-                    label: String::new(),
-                    active: active_led == Some(mode),
-                });
-                x += 23.0;
-            }
-            let custom_active = matches!(
-                active_led,
-                Some(G703LedMode::Fixed(r, g, b)) if !swatches.contains(&(r, g, b))
-            );
+            // Chấm màu Trắng thuần (93..111) vì trắng không nằm trên dải cầu vồng Hue
+            let white_mode = G703LedMode::Fixed(255, 255, 255);
             hits.push(HitRegion {
                 rect: (x, ly + 1.0, x + 18.0, ly + 19.0),
-                action: PopupAction::PickG703CustomColor,
-                label: "+".into(),
-                active: custom_active,
+                action: PopupAction::SetG703Led(white_mode),
+                label: String::new(),
+                active: active_led == Some(white_mode),
             });
-            x += 25.0;
+            x += 23.0;
+
+            // Dải chọn màu cầu vồng trực tiếp (116..244): bấm hoặc kéo trực tiếp đổi màu G703 ngay!
+            let spec_right = width - pad - 10.0 - 78.0;
+            let hue_active = matches!(
+                active_led,
+                Some(G703LedMode::Fixed(r, g, b)) if rgb_to_hue(r, g, b).is_some()
+            );
+            hits.push(HitRegion {
+                rect: (x, ly + 2.0, spec_right, ly + row_h - 2.0),
+                action: PopupAction::G703HueSpectrum,
+                label: String::new(),
+                active: hue_active,
+            });
+            x = spec_right + 5.0;
 
             // Cycle (Đổi màu liên tục)
             hits.push(HitRegion {
-                rect: (x, ly, x + 42.0, ly + row_h),
+                rect: (x, ly, x + 40.0, ly + row_h),
                 action: PopupAction::SetG703Led(G703LedMode::Cycle),
                 label: "Cycle".into(),
                 active: active_led == Some(G703LedMode::Cycle),
             });
-            x += 47.0;
+            x += 44.0;
 
             // Pin (Tự đổi màu theo % pin)
             hits.push(HitRegion {
@@ -768,6 +764,9 @@ struct PopupInner {
     hover_idx: Option<usize>,
     dark: bool,
     last_hide: Option<Instant>,
+    dragging_hue: bool,
+    drag_hue_deg: Option<f32>,
+    last_hue_send: Option<Instant>,
 }
 
 impl PopupInner {
@@ -825,6 +824,9 @@ impl PopupInner {
             hover_idx: None,
             dark: is_dark_mode(),
             last_hide: None,
+            dragging_hue: false,
+            drag_hue_deg: None,
+            last_hue_send: None,
         })
     }
 
@@ -1425,61 +1427,87 @@ impl PopupInner {
                             );
                         }
                     }
-                    PopupAction::PickG703CustomColor => {
-                        let radius = (b - t) / 2.0;
-                        let outer = D2D1_ROUNDED_RECT {
+                    PopupAction::G703HueSpectrum => {
+                        let rr = D2D1_ROUNDED_RECT {
                             rect: D2D_RECT_F { left: l, top: t, right: r, bottom: b },
-                            radiusX: radius,
-                            radiusY: radius,
+                            radiusX: (b - t) / 2.0,
+                            radiusY: (b - t) / 2.0,
                         };
-                        let custom_rgb = if hit.active {
+                        let stops = [
+                            D2D1_GRADIENT_STOP { position: 0.0, color: rgba(255, 0, 0, 1.0) },
+                            D2D1_GRADIENT_STOP { position: 1.0 / 6.0, color: rgba(255, 255, 0, 1.0) },
+                            D2D1_GRADIENT_STOP { position: 2.0 / 6.0, color: rgba(0, 255, 0, 1.0) },
+                            D2D1_GRADIENT_STOP { position: 3.0 / 6.0, color: rgba(0, 255, 255, 1.0) },
+                            D2D1_GRADIENT_STOP { position: 4.0 / 6.0, color: rgba(0, 0, 255, 1.0) },
+                            D2D1_GRADIENT_STOP { position: 5.0 / 6.0, color: rgba(255, 0, 255, 1.0) },
+                            D2D1_GRADIENT_STOP { position: 1.0, color: rgba(255, 0, 0, 1.0) },
+                        ];
+                        if let Ok(coll) = rt.CreateGradientStopCollection(
+                            &stops,
+                            D2D1_GAMMA_2_2,
+                            D2D1_EXTEND_MODE_CLAMP,
+                        ) {
+                            let gprops = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                                startPoint: Vector2 { X: l, Y: (t + b) / 2.0 },
+                                endPoint: Vector2 { X: r, Y: (t + b) / 2.0 },
+                            };
+                            if let Ok(br_grad) = rt.CreateLinearGradientBrush(&gprops, None, &coll) {
+                                rt.FillRoundedRectangle(&rr, &br_grad);
+                            }
+                        }
+                        rt.DrawRoundedRectangle(
+                            &rr,
+                            if hovered || self.dragging_hue { &br_muted } else { &br_border },
+                            1.0,
+                            None,
+                        );
+
+                        // Chấm tròn định vị màu đang chọn ngay trên dải cầu vồng
+                        let current_hue = self.drag_hue_deg.or_else(|| {
                             snap.config
                                 .g703_led
                                 .as_deref()
                                 .and_then(G703LedMode::parse)
                                 .and_then(|m| match m {
-                                    G703LedMode::Fixed(cr, cg, cb) => Some((cr, cg, cb)),
+                                    G703LedMode::Fixed(cr, cg, cb) => rgb_to_hue(cr, cg, cb),
                                     _ => None,
                                 })
-                        } else {
-                            None
-                        };
-                        if let Some((cr, cg, cb)) = custom_rgb {
-                            rt.DrawRoundedRectangle(&outer, &br_accent, 2.0, None);
-                            let inner = D2D1_ROUNDED_RECT {
+                        });
+                        if let Some(hue) = current_hue {
+                            let frac = (hue / 360.0).clamp(0.0, 1.0);
+                            let cx = l + 6.0 + frac * ((r - l) - 12.0).max(1.0);
+                            let cy = (t + b) / 2.0;
+                            let thumb_r = 6.5f32;
+                            let (tr, tg, tb) = hsv_to_rgb(hue);
+                            let thumb = D2D1_ROUNDED_RECT {
                                 rect: D2D_RECT_F {
-                                    left: l + 3.0,
-                                    top: t + 3.0,
-                                    right: r - 3.0,
-                                    bottom: b - 3.0,
+                                    left: cx - thumb_r,
+                                    top: cy - thumb_r,
+                                    right: cx + thumb_r,
+                                    bottom: cy + thumb_r,
                                 },
-                                radiusX: (radius - 3.0).max(2.0),
-                                radiusY: (radius - 3.0).max(2.0),
+                                radiusX: thumb_r,
+                                radiusY: thumb_r,
                             };
-                            if let Ok(br_sw) = rt.CreateSolidColorBrush(&rgba(cr, cg, cb, 1.0), None)
-                            {
-                                rt.FillRoundedRectangle(&inner, &br_sw);
+                            if let (Ok(br_fill), Ok(br_white), Ok(br_dark)) = (
+                                rt.CreateSolidColorBrush(&rgba(tr, tg, tb, 1.0), None),
+                                rt.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None),
+                                rt.CreateSolidColorBrush(&rgba(15, 23, 42, 0.55), None),
+                            ) {
+                                rt.FillRoundedRectangle(&thumb, &br_fill);
+                                rt.DrawRoundedRectangle(&thumb, &br_white, 2.2, None);
+                                let outer_t = D2D1_ROUNDED_RECT {
+                                    rect: D2D_RECT_F {
+                                        left: cx - thumb_r - 1.0,
+                                        top: cy - thumb_r - 1.0,
+                                        right: cx + thumb_r + 1.0,
+                                        bottom: cy + thumb_r + 1.0,
+                                    },
+                                    radiusX: thumb_r + 1.0,
+                                    radiusY: thumb_r + 1.0,
+                                };
+                                rt.DrawRoundedRectangle(&outer_t, &br_dark, 0.9, None);
                             }
-                        } else {
-                            rt.FillRoundedRectangle(&outer, if hovered { &br_hover } else { &br_track });
-                            rt.DrawRoundedRectangle(
-                                &outer,
-                                if hovered { &br_accent } else { &br_border },
-                                1.1,
-                                None,
-                            );
-                            draw_text(
-                                "+",
-                                &self.fmt_small,
-                                D2D_RECT_F {
-                                    left: l,
-                                    top: t - 1.0,
-                                    right: r,
-                                    bottom: b,
-                                },
-                                if hovered { &br_accent } else { &br_text },
-                                DWRITE_TEXT_ALIGNMENT_CENTER,
-                            );
                         }
                     }
                     PopupAction::ToggleBtDevice { .. } => {
@@ -1646,7 +1674,7 @@ impl PopupInner {
             PopupAction::ToggleTrayPin(id) => WorkerCmd::ToggleTrayPin(id.clone()),
             PopupAction::SetG703Dpi(d) => WorkerCmd::SetG703Dpi(*d),
             PopupAction::SetG703Led(m) => WorkerCmd::SetG703Led(*m),
-            PopupAction::PickG703CustomColor => return,
+            PopupAction::G703HueSpectrum => return,
             PopupAction::ToggleBtDevice {
                 address,
                 name,
@@ -1664,42 +1692,48 @@ impl PopupInner {
     }
 }
 
-fn pick_custom_color(initial: (u8, u8, u8)) -> Option<(u8, u8, u8)> {
-    let mut custom = [
-        COLORREF(0x00FF_FFFF),
-        COLORREF(0x00FF_5000),
-        COLORREF(0x00FF_00A0),
-        COLORREF(0x0000_00FF),
-        COLORREF(0x0000_FF00),
-        COLORREF(0x0000_48FF),
-        COLORREF(0x0000_D0FF),
-        COLORREF(0x00D5_FF00),
-        COLORREF(0x0093_2EFF),
-        COLORREF(0x00FF_AA00),
-        COLORREF(0x0080_8080),
-        COLORREF(0x0000_0000),
-        COLORREF(0x00FF_FFFF),
-        COLORREF(0x00FF_FFFF),
-        COLORREF(0x00FF_FFFF),
-        COLORREF(0x00FF_FFFF),
-    ];
-    let init_ref = COLORREF(
-        (initial.0 as u32) | ((initial.1 as u32) << 8) | ((initial.2 as u32) << 16),
-    );
-    let mut cc = CHOOSECOLORW {
-        lStructSize: size_of::<CHOOSECOLORW>() as u32,
-        rgbResult: init_ref,
-        lpCustColors: custom.as_mut_ptr(),
-        Flags: CC_FULLOPEN | CC_RGBINIT,
-        ..Default::default()
-    };
-    // SAFETY: CHOOSECOLORW đặt đúng lStructSize và mảng 16 COLORREF hợp lệ sống hết lời gọi.
-    if unsafe { ChooseColorW(&mut cc).as_bool() } {
-        let v = cc.rgbResult.0;
-        Some(((v & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, ((v >> 16) & 0xFF) as u8))
-    } else {
-        None
+fn hsv_to_rgb(hue_deg: f32) -> (u8, u8, u8) {
+    let h = hue_deg.rem_euclid(360.0) / 60.0;
+    let sector = h.floor() as i32;
+    let f = h - h.floor();
+    let up = (f * 255.0).round() as u8;
+    let down = ((1.0 - f) * 255.0).round() as u8;
+    match sector {
+        0 => (255, up, 0),
+        1 => (down, 255, 0),
+        2 => (0, 255, up),
+        3 => (0, down, 255),
+        4 => (up, 0, 255),
+        _ => (255, 0, down),
     }
+}
+
+fn rgb_to_hue(r: u8, g: u8, b: u8) -> Option<f32> {
+    let rf = r as f32 / 255.0;
+    let gf = g as f32 / 255.0;
+    let bf = b as f32 / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let delta = max - min;
+    if delta < 0.05 {
+        return None;
+    }
+    let h = if (max - rf).abs() < f32::EPSILON {
+        60.0 * (((gf - bf) / delta).rem_euclid(6.0))
+    } else if (max - gf).abs() < f32::EPSILON {
+        60.0 * (((bf - rf) / delta) + 2.0)
+    } else {
+        60.0 * (((rf - gf) / delta) + 4.0)
+    };
+    Some(h.rem_euclid(360.0))
+}
+
+fn hue_from_dip_x(dip_x: f32, rect: (f32, f32, f32, f32)) -> f32 {
+    let (l, _, r, _) = rect;
+    let span = ((r - l) - 12.0).max(1.0);
+    let frac = ((dip_x - (l + 6.0)) / span).clamp(0.0, 1.0);
+    // Giữ dưới 359.0 để đầu phải màu đỏ không bị vòng về 0 làm giật thumb
+    frac * 359.0
 }
 
 pub struct PopupWindow {
@@ -1893,13 +1927,71 @@ unsafe extern "system" fn popup_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            // SAFETY: Đổi tọa độ pixel sang DIP.
+            let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
+            let dip_x = x / scale;
+            let dip_y = y / scale;
+            let started_drag = cell.try_borrow_mut().ok().is_some_and(|mut inner| {
+                if let Some(idx) = inner.hit_test(dip_x, dip_y)
+                    && inner.layout.hits[idx].action == PopupAction::G703HueSpectrum
+                {
+                    let hue = hue_from_dip_x(dip_x, inner.layout.hits[idx].rect);
+                    let (r, g, b) = hsv_to_rgb(hue);
+                    inner.dragging_hue = true;
+                    inner.drag_hue_deg = Some(hue);
+                    inner.last_hue_send = Some(Instant::now());
+                    inner
+                        .controller
+                        .send(WorkerCmd::SetG703Led(G703LedMode::Fixed(r, g, b)));
+                    true
+                } else {
+                    false
+                }
+            });
+            if started_drag {
+                // SAFETY: Bắt chuột để kéo mượt trên thanh cầu vồng kể cả khi lệch nhẹ ra ngoài thanh.
+                unsafe {
+                    let _ = SetCapture(hwnd);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             // SAFETY: Lấy DPI cửa sổ để đổi sang DIP.
             let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
+            let dip_x = x / scale;
+            let dip_y = y / scale;
             let changed = cell.try_borrow_mut().ok().is_some_and(|mut inner| {
-                let next = inner.hit_test(x / scale, y / scale);
+                if inner.dragging_hue {
+                    if let Some(hit) = inner
+                        .layout
+                        .hits
+                        .iter()
+                        .find(|h| h.action == PopupAction::G703HueSpectrum)
+                    {
+                        let hue = hue_from_dip_x(dip_x, hit.rect);
+                        inner.drag_hue_deg = Some(hue);
+                        let should_send = inner
+                            .last_hue_send
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(80));
+                        if should_send {
+                            let (r, g, b) = hsv_to_rgb(hue);
+                            inner.last_hue_send = Some(Instant::now());
+                            inner
+                                .controller
+                                .send(WorkerCmd::SetG703Led(G703LedMode::Fixed(r, g, b)));
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+                let next = inner.hit_test(dip_x, dip_y);
                 if next != inner.hover_idx {
                     inner.hover_idx = next;
                     true
@@ -1908,7 +2000,7 @@ unsafe extern "system" fn popup_wnd_proc(
                 }
             });
             if changed {
-                // SAFETY: Yêu cầu vẽ lại hover state sau khi đã nhả borrow.
+                // SAFETY: Yêu cầu vẽ lại hover / vị trí kéo màu sau khi đã nhả borrow.
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
@@ -1920,39 +2012,48 @@ unsafe extern "system" fn popup_wnd_proc(
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             // SAFETY: Đổi tọa độ pixel sang DIP.
             let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
-            let picked = cell.try_borrow().ok().and_then(|inner| {
-                let idx = inner.hit_test(x / scale, y / scale)?;
-                Some((
-                    inner.layout.hits[idx].action.clone(),
-                    Arc::clone(&inner.controller),
-                ))
-            });
-            if let Some((action, ctrl)) = picked {
-                if matches!(action, PopupAction::PickG703CustomColor) {
-                    // Nhả borrow xong mới gọi ShowWindow(SW_HIDE) để WM_ACTIVATE chạy sạch sẽ.
-                    // SAFETY: Ẩn cửa sổ popup hợp lệ trước khi mở hộp thoại ChooseColorW.
-                    unsafe {
-                        let _ = ShowWindow(hwnd, SW_HIDE);
-                    }
-                    let initial = ctrl
-                        .snapshot()
-                        .config
-                        .g703_led
-                        .as_deref()
-                        .and_then(G703LedMode::parse)
-                        .and_then(|m| match m {
-                            G703LedMode::Fixed(r, g, b) => Some((r, g, b)),
-                            _ => None,
-                        })
-                        .unwrap_or((0, 180, 255));
-                    std::thread::spawn(move || {
-                        if let Some((r, g, b)) = pick_custom_color(initial) {
-                            ctrl.send(WorkerCmd::SetG703Led(G703LedMode::Fixed(r, g, b)));
-                        }
-                    });
-                } else if let Ok(inner) = cell.try_borrow() {
-                    inner.dispatch(&action);
+            let dip_x = x / scale;
+            let dip_y = y / scale;
+            let finished_drag = cell.try_borrow_mut().ok().is_some_and(|mut inner| {
+                if !inner.dragging_hue {
+                    return false;
                 }
+                inner.dragging_hue = false;
+                if let Some(hit) = inner
+                    .layout
+                    .hits
+                    .iter()
+                    .find(|h| h.action == PopupAction::G703HueSpectrum)
+                {
+                    let hue = hue_from_dip_x(dip_x, hit.rect);
+                    let (r, g, b) = hsv_to_rgb(hue);
+                    inner.drag_hue_deg = None;
+                    inner
+                        .controller
+                        .send(WorkerCmd::SetG703Led(G703LedMode::Fixed(r, g, b)));
+                }
+                true
+            });
+            if finished_drag {
+                // SAFETY: Thả bắt chuột sau khi kéo xong trên thanh màu.
+                unsafe {
+                    let _ = ReleaseCapture();
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                return LRESULT(0);
+            }
+            if let Ok(inner) = cell.try_borrow()
+                && let Some(idx) = inner.hit_test(dip_x, dip_y)
+            {
+                let action = inner.layout.hits[idx].action.clone();
+                inner.dispatch(&action);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            if let Ok(mut inner) = cell.try_borrow_mut() {
+                inner.dragging_hue = false;
+                inner.drag_hue_deg = None;
             }
             LRESULT(0)
         }
@@ -1961,6 +2062,8 @@ unsafe extern "system" fn popup_wnd_proc(
                 if let Ok(mut inner) = cell.try_borrow_mut() {
                     inner.last_hide = Some(Instant::now());
                     inner.hover_idx = None;
+                    inner.dragging_hue = false;
+                    inner.drag_hue_deg = None;
                 }
                 // SAFETY: Click ra ngoài tự ẩn popup (không giữ borrow nào).
                 unsafe {
@@ -2054,11 +2157,16 @@ mod tests {
         assert!(led_hits.contains(&G703LedMode::Off));
         assert!(led_hits.contains(&G703LedMode::Cycle));
         assert!(led_hits.contains(&G703LedMode::Battery));
-        assert!(led_hits.contains(&G703LedMode::Fixed(0, 80, 255)));
+        assert!(led_hits.contains(&G703LedMode::Fixed(255, 255, 255)));
         assert!(layout
             .hits
             .iter()
-            .any(|h| h.action == PopupAction::PickG703CustomColor));
+            .any(|h| h.action == PopupAction::G703HueSpectrum));
+        assert_eq!(hsv_to_rgb(0.0), (255, 0, 0));
+        assert_eq!(hsv_to_rgb(120.0), (0, 255, 0));
+        assert_eq!(hsv_to_rgb(240.0), (0, 0, 255));
+        assert_eq!(rgb_to_hue(255, 255, 255), None);
+        assert!((rgb_to_hue(0, 0, 255).unwrap() - 240.0).abs() < 1.0);
     }
 
     #[test]
