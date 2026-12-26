@@ -107,7 +107,7 @@ pub fn build_rgb_0x8071_set_zone(
     build_long_request(dev_idx, feat_idx, 0x01, p)
 }
 
-/// Tạo gói `0x8100` (`Onboard Profiles`, func 0x01 `setMode`): `0x02` = Host Mode (cho phép chỉnh LED live qua 0x8071), `0x01` = Onboard Mode.
+/// Tạo gói `0x8100` (`Onboard Profiles`, func 0x01 `setMode`): `0x02` = Host Mode, `0x01` = Onboard Mode.
 pub fn build_onboard_set_mode(dev_idx: u8, feat_idx: u8, host_mode: bool) -> [u8; 7] {
     build_short_request(
         dev_idx,
@@ -117,13 +117,23 @@ pub fn build_onboard_set_mode(dev_idx: u8, feat_idx: u8, host_mode: bool) -> [u8
     )
 }
 
-/// Tạo gói `0x8071` func 0x08 bật/tắt quyền điều khiển LED phần mềm (SW control = 1).
+/// Tạo gói `0x8071` func 0x05 bật/tắt quyền điều khiển LED phần mềm (`[0x01, 0x03, 0x05]` = ON, `[0x01, 0x00, 0x00]` = OFF).
 pub fn build_rgb_0x8071_sw_control(dev_idx: u8, feat_idx: u8, sw_on: bool) -> [u8; 7] {
+    let params = if sw_on {
+        [0x01, 0x03, 0x05]
+    } else {
+        [0x01, 0x00, 0x00]
+    };
+    build_short_request(dev_idx, feat_idx, 0x05, params)
+}
+
+/// Tạo gói `0x8071` func 0x08 (power/active LED state).
+pub fn build_rgb_0x8071_power_state(dev_idx: u8, feat_idx: u8, active: bool) -> [u8; 7] {
     build_short_request(
         dev_idx,
         feat_idx,
         0x08,
-        [0x01, if sw_on { 0x01 } else { 0x00 }, 0x00],
+        [0x01, if active { 0x01 } else { 0x00 }, 0x00],
     )
 }
 
@@ -376,6 +386,14 @@ mod tests {
         );
         assert_eq!(
             build_rgb_0x8071_sw_control(0x01, 0x07, true),
+            [0x10, 0x01, 0x07, 0x5A, 0x01, 0x03, 0x05]
+        );
+        assert_eq!(
+            build_rgb_0x8071_sw_control(0x01, 0x07, false),
+            [0x10, 0x01, 0x07, 0x5A, 0x01, 0x00, 0x00]
+        );
+        assert_eq!(
+            build_rgb_0x8071_power_state(0x01, 0x07, true),
             [0x10, 0x01, 0x07, 0x8A, 0x01, 0x01, 0x00]
         );
         assert_eq!(

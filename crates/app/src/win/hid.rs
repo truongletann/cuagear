@@ -630,13 +630,19 @@ pub fn set_g703_led(
         )
         .and_then(|r| hidpp::parse_feature_index(&r));
 
-        // Với chế độ Cycle: nhả quyền phần mềm và đưa 0x8100 về Onboard Mode (0x01) để chuột tự chạy
-        // hiệu ứng cầu vồng RGB phần cứng mượt mà, không tốn CPU/USB và không xung đột với Host Mode.
+        // Với chế độ Cycle: tắt SW control (0x8071 func 0x05 = 0) + chuyển 0x8100 về Onboard Mode (0x01)
+        // + nạp lại profile hiện tại để chuột chạy hiệu ứng cầu vồng RGB phần cứng ngay lập tức.
         if resolved == G703LedMode::Cycle {
             let _ = hidpp_exchange(
                 h_short.0,
                 Some(h_long.0),
                 hidpp::build_rgb_0x8071_sw_control(dev_idx, fidx, false),
+                160,
+            );
+            let _ = hidpp_exchange(
+                h_short.0,
+                Some(h_long.0),
+                hidpp::build_rgb_0x8071_power_state(dev_idx, fidx, false),
                 160,
             );
             if let Some(ob_idx) = onboard_idx
@@ -648,12 +654,26 @@ pub fn set_g703_led(
                 )
                 .is_some()
             {
+                if let Some(cur) = hidpp_exchange(
+                    h_short.0,
+                    Some(h_long.0),
+                    hidpp::build_short_request(dev_idx, ob_idx, 0x04, [0, 0, 0]),
+                    160,
+                ) && cur.len() >= 6
+                {
+                    let _ = hidpp_exchange(
+                        h_short.0,
+                        Some(h_long.0),
+                        hidpp::build_short_request(dev_idx, ob_idx, 0x03, [cur[4], cur[5], 0]),
+                        160,
+                    );
+                }
                 return Ok(());
             }
         }
 
-        // Với Tắt / màu tĩnh / Pin: chuyển 0x8100 sang Host Mode (0x02) — chỉ trong RAM, không ghi đè
-        // EEPROM onboard — giúp G703 HERO nhận lệnh đổi màu trực tiếp qua 0x8071 (giống G HUB / OpenRGB).
+        // Với Tắt / Trắng / dải cầu vồng / Pin: bắt buộc bật CẢ HAI:
+        // (1) 0x8100 -> Host Mode (0x02), và (2) 0x8071 func 0x05 -> [0x01, 0x03, 0x05] (SW control ON).
         if let Some(ob_idx) = onboard_idx {
             let _ = hidpp_exchange(
                 h_short.0,
@@ -662,12 +682,16 @@ pub fn set_g703_led(
                 160,
             );
         }
-
-        // Bật kiểm soát LED phần mềm trên 0x8071 rồi áp dụng cho cả 2 vùng: 0 = con lăn, 1 = logo G.
         let _ = hidpp_exchange(
             h_short.0,
             Some(h_long.0),
             hidpp::build_rgb_0x8071_sw_control(dev_idx, fidx, true),
+            160,
+        );
+        let _ = hidpp_exchange(
+            h_short.0,
+            Some(h_long.0),
+            hidpp::build_rgb_0x8071_power_state(dev_idx, fidx, true),
             160,
         );
         let mut any_ok = false;
