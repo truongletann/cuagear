@@ -622,15 +622,39 @@ pub fn set_g703_led(
             continue;
         };
 
-        // Chuyển 0x8100 (Onboard Profiles) sang Host Mode (0x02) — không ghi đè EEPROM onboard,
-        // giúp G703 HERO chấp nhận lệnh đổi màu LED trực tiếp qua 0x8071 (giống G HUB / OpenRGB).
-        if let Some(ob_resp) = hidpp_exchange(
+        let onboard_idx = hidpp_exchange(
             h_short.0,
             Some(h_long.0),
             hidpp::build_get_feature_index(dev_idx, hidpp::FEAT_ONBOARD_PROFILES),
             160,
-        ) && let Some(ob_idx) = hidpp::parse_feature_index(&ob_resp)
-        {
+        )
+        .and_then(|r| hidpp::parse_feature_index(&r));
+
+        // Với chế độ Cycle: nhả quyền phần mềm và đưa 0x8100 về Onboard Mode (0x01) để chuột tự chạy
+        // hiệu ứng cầu vồng RGB phần cứng mượt mà, không tốn CPU/USB và không xung đột với Host Mode.
+        if resolved == G703LedMode::Cycle {
+            let _ = hidpp_exchange(
+                h_short.0,
+                Some(h_long.0),
+                hidpp::build_rgb_0x8071_sw_control(dev_idx, fidx, false),
+                160,
+            );
+            if let Some(ob_idx) = onboard_idx
+                && hidpp_exchange(
+                    h_short.0,
+                    Some(h_long.0),
+                    hidpp::build_onboard_set_mode(dev_idx, ob_idx, false),
+                    160,
+                )
+                .is_some()
+            {
+                return Ok(());
+            }
+        }
+
+        // Với Tắt / màu tĩnh / Pin: chuyển 0x8100 sang Host Mode (0x02) — chỉ trong RAM, không ghi đè
+        // EEPROM onboard — giúp G703 HERO nhận lệnh đổi màu trực tiếp qua 0x8071 (giống G HUB / OpenRGB).
+        if let Some(ob_idx) = onboard_idx {
             let _ = hidpp_exchange(
                 h_short.0,
                 Some(h_long.0),
