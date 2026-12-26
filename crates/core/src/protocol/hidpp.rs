@@ -88,11 +88,11 @@ pub fn build_rgb_0x8071_set_zone(
         }
         G703LedMode::Cycle => {
             // func0(z=0, e=2) trên G703 HERO xác nhận Cycle = 0x03 (min period 0x03E0)
+            // Định dạng 0x8071 Cycle: p[2..7]=0, p[7..9]=period_ms BE (5000ms=0x1388), p[9]=brightness (0x64=100%)
             p[1] = 0x03;
-            // Chu kỳ 5000ms (0x1388) tại p[5..7], độ sáng 100% (0x64) tại p[7]
-            p[5] = 0x13;
-            p[6] = 0x88;
-            p[7] = 0x64;
+            p[7] = 0x13;
+            p[8] = 0x88;
+            p[9] = 0x64;
             p[12] = 0x01;
         }
         G703LedMode::Battery => {
@@ -357,7 +357,7 @@ mod tests {
 
         let cycle = build_rgb_0x8071_set_zone(0x01, 0x07, 1, G703LedMode::Cycle);
         assert_eq!(cycle[5], 0x03);
-        assert_eq!(cycle[9..12], [0x13, 0x88, 0x64]);
+        assert_eq!(cycle[11..14], [0x13, 0x88, 0x64]);
 
         assert_eq!(G703LedMode::parse("off"), Some(G703LedMode::Off));
         assert_eq!(G703LedMode::parse("cycle"), Some(G703LedMode::Cycle));
