@@ -74,7 +74,7 @@ pub fn build_rgb_0x8071_set_zone(
             p[12] = 0x01;
         }
         G703LedMode::Breathing(r, g, b) => {
-            p[1] = 0x02;
+            p[1] = 0x03;
             p[2] = r;
             p[3] = g;
             p[4] = b;
@@ -85,10 +85,10 @@ pub fn build_rgb_0x8071_set_zone(
             p[12] = 0x01;
         }
         G703LedMode::Cycle => {
-            p[1] = 0x03;
-            // Chu kỳ ~8000ms (0x1F40), độ sáng 100% (0x64)
-            p[7] = 0x1F;
-            p[8] = 0x40;
+            p[1] = 0x02;
+            // Chu kỳ ~5000ms (0x1388), độ sáng 100% (0x64)
+            p[7] = 0x13;
+            p[8] = 0x88;
             p[9] = 0x64;
             p[12] = 0x01;
         }
@@ -344,7 +344,7 @@ mod tests {
         assert_eq!(fixed[16], 0x01);
 
         let cycle = build_rgb_0x8071_set_zone(0x01, 0x07, 1, G703LedMode::Cycle);
-        assert_eq!(cycle[5], 0x03);
+        assert_eq!(cycle[5], 0x02);
         assert_eq!(cycle[13], 0x64);
 
         assert_eq!(G703LedMode::parse("off"), Some(G703LedMode::Off));

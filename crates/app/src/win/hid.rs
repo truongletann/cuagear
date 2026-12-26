@@ -756,11 +756,7 @@ fn probe_g703_rgb(all: &[HidDeviceInfo]) -> String {
         let h_long = long_dev.and_then(|d| open_rw(&d.path, true).ok());
         let hl = h_long.as_ref().map(|h| h.0);
 
-        for &(name, fid) in &[
-            ("0x8070 ColorLED", 0x8070u16),
-            ("0x8071 RGBEffects", 0x8071u16),
-            ("0x8060 ReportRate", 0x8060u16),
-        ] {
+        for &(name, fid) in &[("0x8071 RGBEffects", 0x8071u16), ("0x8060 ReportRate", 0x8060u16)] {
             if let Some(resp) =
                 hidpp_exchange(h_short.0, hl, hidpp::build_get_feature_index(dev_idx, fid), 200)
             {
@@ -777,6 +773,19 @@ fn probe_g703_rgb(all: &[HidDeviceInfo]) -> String {
                     if fid == 0x8071
                         && let Some(hl_h) = hl
                     {
+                        for e in 0u8..6 {
+                            if let Some(bytes) = hidpp_exchange(
+                                h_short.0,
+                                Some(hl_h),
+                                hidpp::build_short_request(dev_idx, fidx, 0x00, [0, e, 0]),
+                                120,
+                            ) {
+                                out.push_str(&format!(
+                                    "    func0(z=0, e={e}): {:02X?}\n",
+                                    &bytes[..bytes.len().min(16)]
+                                ));
+                            }
+                        }
                         for f in [0x04u8, 0x05, 0x07, 0x08] {
                             let r = hidpp_exchange(
                                 h_short.0,

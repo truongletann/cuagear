@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use cuagear_core::model::{AudioEndpoint, BatteryDevice, DeviceKind, G703LedMode, PowerState};
 use cuagear_core::tray_summary::BatteryTier;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_SIZE_U, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
@@ -27,6 +27,7 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromPoint, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -53,6 +54,7 @@ pub enum PopupAction {
     ToggleTrayPin(String),
     SetG703Dpi(u16),
     SetG703Led(G703LedMode),
+    PickG703CustomColor,
     ToggleBtDevice {
         address: u64,
         name: String,
@@ -294,14 +296,13 @@ pub fn compute_layout(snapshot: &AppSnapshot, width: f32) -> Layout {
             });
             x += 36.0;
 
-            // 6 chấm màu nhanh (màu LED thuần để hiển thị chuẩn trên đèn RGB vật lý của G703)
-            let swatches: [(u8, u8, u8); 6] = [
+            // 5 chấm màu nhanh + nút "+" mở bảng chọn màu bất kỳ (ChooseColorW)
+            let swatches: [(u8, u8, u8); 5] = [
                 (255, 255, 255), // Trắng
                 (0, 80, 255),    // Xanh dương
                 (160, 0, 255),   // Tím
                 (255, 0, 0),     // Đỏ
                 (0, 255, 0),     // Xanh lá
-                (255, 72, 0),    // Cam
             ];
             for (r, g, b) in swatches {
                 let mode = G703LedMode::Fixed(r, g, b);
@@ -313,7 +314,17 @@ pub fn compute_layout(snapshot: &AppSnapshot, width: f32) -> Layout {
                 });
                 x += 23.0;
             }
-            x += 2.0;
+            let custom_active = matches!(
+                active_led,
+                Some(G703LedMode::Fixed(r, g, b)) if !swatches.contains(&(r, g, b))
+            );
+            hits.push(HitRegion {
+                rect: (x, ly + 1.0, x + 18.0, ly + 19.0),
+                action: PopupAction::PickG703CustomColor,
+                label: "+".into(),
+                active: custom_active,
+            });
+            x += 25.0;
 
             // Cycle (Đổi màu liên tục)
             hits.push(HitRegion {
@@ -1414,6 +1425,63 @@ impl PopupInner {
                             );
                         }
                     }
+                    PopupAction::PickG703CustomColor => {
+                        let radius = (b - t) / 2.0;
+                        let outer = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { left: l, top: t, right: r, bottom: b },
+                            radiusX: radius,
+                            radiusY: radius,
+                        };
+                        let custom_rgb = if hit.active {
+                            snap.config
+                                .g703_led
+                                .as_deref()
+                                .and_then(G703LedMode::parse)
+                                .and_then(|m| match m {
+                                    G703LedMode::Fixed(cr, cg, cb) => Some((cr, cg, cb)),
+                                    _ => None,
+                                })
+                        } else {
+                            None
+                        };
+                        if let Some((cr, cg, cb)) = custom_rgb {
+                            rt.DrawRoundedRectangle(&outer, &br_accent, 2.0, None);
+                            let inner = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: l + 3.0,
+                                    top: t + 3.0,
+                                    right: r - 3.0,
+                                    bottom: b - 3.0,
+                                },
+                                radiusX: (radius - 3.0).max(2.0),
+                                radiusY: (radius - 3.0).max(2.0),
+                            };
+                            if let Ok(br_sw) = rt.CreateSolidColorBrush(&rgba(cr, cg, cb, 1.0), None)
+                            {
+                                rt.FillRoundedRectangle(&inner, &br_sw);
+                            }
+                        } else {
+                            rt.FillRoundedRectangle(&outer, if hovered { &br_hover } else { &br_track });
+                            rt.DrawRoundedRectangle(
+                                &outer,
+                                if hovered { &br_accent } else { &br_border },
+                                1.1,
+                                None,
+                            );
+                            draw_text(
+                                "+",
+                                &self.fmt_small,
+                                D2D_RECT_F {
+                                    left: l,
+                                    top: t - 1.0,
+                                    right: r,
+                                    bottom: b,
+                                },
+                                if hovered { &br_accent } else { &br_text },
+                                DWRITE_TEXT_ALIGNMENT_CENTER,
+                            );
+                        }
+                    }
                     PopupAction::ToggleBtDevice { .. } => {
                         let rr = D2D1_ROUNDED_RECT {
                             rect: D2D_RECT_F { left: l, top: t, right: r, bottom: b },
@@ -1578,6 +1646,7 @@ impl PopupInner {
             PopupAction::ToggleTrayPin(id) => WorkerCmd::ToggleTrayPin(id.clone()),
             PopupAction::SetG703Dpi(d) => WorkerCmd::SetG703Dpi(*d),
             PopupAction::SetG703Led(m) => WorkerCmd::SetG703Led(*m),
+            PopupAction::PickG703CustomColor => return,
             PopupAction::ToggleBtDevice {
                 address,
                 name,
@@ -1592,6 +1661,44 @@ impl PopupInner {
             PopupAction::ToggleHfpGuard => WorkerCmd::ToggleHfpGuard,
         };
         self.controller.send(cmd);
+    }
+}
+
+fn pick_custom_color(initial: (u8, u8, u8)) -> Option<(u8, u8, u8)> {
+    let mut custom = [
+        COLORREF(0x00FF_FFFF),
+        COLORREF(0x00FF_5000),
+        COLORREF(0x00FF_00A0),
+        COLORREF(0x0000_00FF),
+        COLORREF(0x0000_FF00),
+        COLORREF(0x0000_48FF),
+        COLORREF(0x0000_D0FF),
+        COLORREF(0x00D5_FF00),
+        COLORREF(0x0093_2EFF),
+        COLORREF(0x00FF_AA00),
+        COLORREF(0x0080_8080),
+        COLORREF(0x0000_0000),
+        COLORREF(0x00FF_FFFF),
+        COLORREF(0x00FF_FFFF),
+        COLORREF(0x00FF_FFFF),
+        COLORREF(0x00FF_FFFF),
+    ];
+    let init_ref = COLORREF(
+        (initial.0 as u32) | ((initial.1 as u32) << 8) | ((initial.2 as u32) << 16),
+    );
+    let mut cc = CHOOSECOLORW {
+        lStructSize: size_of::<CHOOSECOLORW>() as u32,
+        rgbResult: init_ref,
+        lpCustColors: custom.as_mut_ptr(),
+        Flags: CC_FULLOPEN | CC_RGBINIT,
+        ..Default::default()
+    };
+    // SAFETY: CHOOSECOLORW đặt đúng lStructSize và mảng 16 COLORREF hợp lệ sống hết lời gọi.
+    if unsafe { ChooseColorW(&mut cc).as_bool() } {
+        let v = cc.rgbResult.0;
+        Some(((v & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, ((v >> 16) & 0xFF) as u8))
+    } else {
+        None
     }
 }
 
@@ -1813,11 +1920,39 @@ unsafe extern "system" fn popup_wnd_proc(
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             // SAFETY: Đổi tọa độ pixel sang DIP.
             let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
-            if let Ok(inner) = cell.try_borrow()
-                && let Some(idx) = inner.hit_test(x / scale, y / scale)
-            {
-                let action = inner.layout.hits[idx].action.clone();
-                inner.dispatch(&action);
+            let picked = cell.try_borrow().ok().and_then(|inner| {
+                let idx = inner.hit_test(x / scale, y / scale)?;
+                Some((
+                    inner.layout.hits[idx].action.clone(),
+                    Arc::clone(&inner.controller),
+                ))
+            });
+            if let Some((action, ctrl)) = picked {
+                if matches!(action, PopupAction::PickG703CustomColor) {
+                    // Nhả borrow xong mới gọi ShowWindow(SW_HIDE) để WM_ACTIVATE chạy sạch sẽ.
+                    // SAFETY: Ẩn cửa sổ popup hợp lệ trước khi mở hộp thoại ChooseColorW.
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                    let initial = ctrl
+                        .snapshot()
+                        .config
+                        .g703_led
+                        .as_deref()
+                        .and_then(G703LedMode::parse)
+                        .and_then(|m| match m {
+                            G703LedMode::Fixed(r, g, b) => Some((r, g, b)),
+                            _ => None,
+                        })
+                        .unwrap_or((0, 180, 255));
+                    std::thread::spawn(move || {
+                        if let Some((r, g, b)) = pick_custom_color(initial) {
+                            ctrl.send(WorkerCmd::SetG703Led(G703LedMode::Fixed(r, g, b)));
+                        }
+                    });
+                } else if let Ok(inner) = cell.try_borrow() {
+                    inner.dispatch(&action);
+                }
             }
             LRESULT(0)
         }
@@ -1920,6 +2055,10 @@ mod tests {
         assert!(led_hits.contains(&G703LedMode::Cycle));
         assert!(led_hits.contains(&G703LedMode::Battery));
         assert!(led_hits.contains(&G703LedMode::Fixed(0, 80, 255)));
+        assert!(layout
+            .hits
+            .iter()
+            .any(|h| h.action == PopupAction::PickG703CustomColor));
     }
 
     #[test]
