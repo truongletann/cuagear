@@ -8,6 +8,7 @@ pub struct Config {
     pub hidden_audio: Vec<String>,
     pub g703_dpi_presets: Vec<u16>,
     pub osd_capslock: bool,
+    pub tray_device: Option<String>,
 }
 
 impl Default for Config {
@@ -21,6 +22,7 @@ impl Default for Config {
             hidden_audio: Vec::new(),
             g703_dpi_presets: vec![800, 1600, 3200],
             osd_capslock: true,
+            tray_device: None,
         }
     }
 }
@@ -29,6 +31,8 @@ impl Default for Config {
 pub struct UiState {
     pub hfp_guard: Option<bool>,
     pub preferred_mic: Option<String>,
+    /// `None` = dùng theo config.toml; `Some("")` = tự động (thấp nhất); `Some(id)` = ghim thiết bị đó lên khay.
+    pub tray_device: Option<String>,
 }
 
 pub fn default_config_template() -> &'static str {
@@ -58,6 +62,9 @@ g703_dpi_presets = [800, 1600, 3200]
 
 # Hiện thông báo nổi gọn (OSD) khi bật/tắt CapsLock
 osd_capslock = true
+
+# Ghim 1 thiết bị cố định lên icon khay ("g703", "monsgeek-m1w", hoặc "" = tự động thấp nhất)
+tray_device = ""
 "#
 }
 
@@ -114,6 +121,12 @@ pub fn parse_config(input: &str) -> Config {
                     cfg.osd_capslock = b;
                 }
             }
+            "tray_device" => {
+                if let Some(s) = parse_string(val) {
+                    let trimmed = s.trim();
+                    cfg.tray_device = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                }
+            }
             _ => {}
         }
     }
@@ -137,6 +150,11 @@ pub fn parse_ui_state(input: &str) -> UiState {
                     st.preferred_mic = Some(s);
                 }
             }
+            "tray_device" => {
+                if let Some(s) = parse_string(val) {
+                    st.tray_device = Some(s);
+                }
+            }
             _ => {}
         }
     }
@@ -151,6 +169,9 @@ pub fn serialize_ui_state(state: &UiState) -> String {
     if let Some(ref mic) = state.preferred_mic {
         out.push_str(&format!("preferred_mic = \"{}\"\n", escape_string(mic)));
     }
+    if let Some(ref dev) = state.tray_device {
+        out.push_str(&format!("tray_device = \"{}\"\n", escape_string(dev)));
+    }
     out
 }
 
@@ -161,6 +182,10 @@ pub fn merge(config: &Config, state: &UiState) -> Config {
     }
     if let Some(ref mic) = state.preferred_mic {
         out.preferred_mic = mic.clone();
+    }
+    if let Some(ref dev) = state.tray_device {
+        let trimmed = dev.trim();
+        out.tray_device = (!trimmed.is_empty()).then(|| trimmed.to_string());
     }
     out
 }
@@ -363,6 +388,7 @@ osd_capslock = maybe
         let st = UiState {
             hfp_guard: Some(false),
             preferred_mic: Some("Mic \"Pro\" \\1".into()),
+            tray_device: None,
         };
         let raw = serialize_ui_state(&st);
         let parsed = parse_ui_state(&raw);
@@ -375,9 +401,28 @@ osd_capslock = maybe
         let partial = UiState {
             hfp_guard: None,
             preferred_mic: Some("Desk Mic".into()),
+            tray_device: None,
         };
         let merged2 = merge(&Config::default(), &partial);
         assert!(merged2.hfp_guard);
         assert_eq!(merged2.preferred_mic, "Desk Mic");
+    }
+
+    #[test]
+    fn tray_device_persists_in_ui_state_and_merges_with_config() {
+        let st = UiState {
+            hfp_guard: Some(true),
+            preferred_mic: None,
+            tray_device: Some("g703".into()),
+        };
+        let raw = serialize_ui_state(&st);
+        let parsed = parse_ui_state(&raw);
+        assert_eq!(parsed.tray_device.as_deref(), Some("g703"));
+
+        let merged = merge(&Config::default(), &parsed);
+        assert_eq!(merged.tray_device.as_deref(), Some("g703"));
+
+        let from_cfg = parse_config("tray_device = \"monsgeek-m1w\"\n");
+        assert_eq!(from_cfg.tray_device.as_deref(), Some("monsgeek-m1w"));
     }
 }

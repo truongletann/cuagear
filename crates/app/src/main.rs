@@ -17,8 +17,8 @@ use win::osd::{CapsOsd, handle_raw_input_capslock, register_capslock_raw_input};
 use win::popup::PopupWindow;
 use win::setup::UpdateOutcome;
 use win::tray::{
-    IDM_AUTOSTART, IDM_EXIT, IDM_HFP_GUARD, IDM_OPEN_CONFIG, IDM_REFRESH, IDM_UPDATE, TrayIcon,
-    WM_TRAY_ICON, show_context_menu_for,
+    IDM_AUTOSTART, IDM_EXIT, IDM_HFP_GUARD, IDM_OPEN_CONFIG, IDM_PIN_AUTO, IDM_PIN_DEV_BASE,
+    IDM_REFRESH, IDM_UPDATE, TrayIcon, WM_TRAY_ICON, show_context_menu_for,
 };
 use win::{ComGuard, SingleInstance, setup, wide};
 use windows::Win32::Devices::HumanInterfaceDevice::HidD_GetHidGuid;
@@ -240,10 +240,21 @@ unsafe extern "system" fn host_wnd_proc(
                 let menu_state = cell.try_borrow_mut().ok().map(|mut host| {
                     host.popup.hide();
                     let snap = host.controller.snapshot();
-                    (snap.config.hfp_guard, setup::is_autostart_enabled())
+                    (
+                        snap.config.hfp_guard,
+                        setup::is_autostart_enabled(),
+                        snap.devices,
+                        snap.config.tray_device,
+                    )
                 });
-                if let Some((hfp_guard, autostart)) = menu_state {
-                    show_context_menu_for(hwnd, hfp_guard, autostart);
+                if let Some((hfp_guard, autostart, devices, pinned)) = menu_state {
+                    show_context_menu_for(
+                        hwnd,
+                        hfp_guard,
+                        autostart,
+                        &devices,
+                        pinned.as_deref(),
+                    );
                 }
             }
             LRESULT(0)
@@ -359,6 +370,26 @@ unsafe extern "system" fn host_wnd_proc(
                                 );
                             }
                         });
+                    }
+                }
+                IDM_PIN_AUTO => {
+                    if let Ok(host) = cell.try_borrow() {
+                        host.controller.send(WorkerCmd::SetTrayDevice(None));
+                    }
+                }
+                id if (IDM_PIN_DEV_BASE..IDM_PIN_DEV_BASE + 16).contains(&id) => {
+                    let idx = id - IDM_PIN_DEV_BASE;
+                    if let Ok(host) = cell.try_borrow() {
+                        let snap = host.controller.snapshot();
+                        if let Some(dev) = snap
+                            .devices
+                            .iter()
+                            .filter(|d| d.power != cuagear_core::model::PowerState::Disconnected)
+                            .nth(idx)
+                        {
+                            host.controller
+                                .send(WorkerCmd::SetTrayDevice(Some(dev.id.clone())));
+                        }
                     }
                 }
                 IDM_EXIT => {

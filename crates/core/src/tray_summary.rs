@@ -14,31 +14,54 @@ pub struct TraySummary {
     pub charging: bool,
     pub tier: BatteryTier,
     pub tooltip: String,
+    pub active_device_id: Option<String>,
 }
 
 pub fn summarize(devices: &[BatteryDevice], low_threshold: u8) -> TraySummary {
-    let mut lowest: Option<(u8, bool)> = None;
-    for d in devices {
-        if !matches!(
-            d.power,
-            PowerState::Discharging | PowerState::Charging | PowerState::Full
-        ) {
-            continue;
-        }
-        let Some(pct) = d.percent else { continue };
-        let charging = d.power == PowerState::Charging;
-        match lowest {
-            None => lowest = Some((pct, charging)),
-            Some((cur_pct, _)) if pct < cur_pct => lowest = Some((pct, charging)),
-            Some((cur_pct, cur_chg)) if pct == cur_pct && charging && !cur_chg => {
-                lowest = Some((pct, true));
-            }
-            _ => {}
-        }
-    }
+    summarize_for(devices, low_threshold, None)
+}
 
-    let (percent, charging, tier) = match lowest {
-        Some((pct, chg)) => {
+pub fn summarize_for(
+    devices: &[BatteryDevice],
+    low_threshold: u8,
+    pinned_device_id: Option<&str>,
+) -> TraySummary {
+    let chosen: Option<(&BatteryDevice, u8, bool)> = if let Some(pin_id) = pinned_device_id {
+        devices.iter().find(|d| d.id == pin_id).and_then(|d| {
+            if matches!(
+                d.power,
+                PowerState::Discharging | PowerState::Charging | PowerState::Full
+            ) {
+                d.percent.map(|p| (d, p, d.power == PowerState::Charging))
+            } else {
+                None
+            }
+        })
+    } else {
+        let mut lowest: Option<(&BatteryDevice, u8, bool)> = None;
+        for d in devices {
+            if !matches!(
+                d.power,
+                PowerState::Discharging | PowerState::Charging | PowerState::Full
+            ) {
+                continue;
+            }
+            let Some(pct) = d.percent else { continue };
+            let charging = d.power == PowerState::Charging;
+            match lowest {
+                None => lowest = Some((d, pct, charging)),
+                Some((_, cur_pct, _)) if pct < cur_pct => lowest = Some((d, pct, charging)),
+                Some((_, cur_pct, cur_chg)) if pct == cur_pct && charging && !cur_chg => {
+                    lowest = Some((d, pct, true));
+                }
+                _ => {}
+            }
+        }
+        lowest
+    };
+
+    let (percent, charging, tier, active_device_id) = match chosen {
+        Some((d, pct, chg)) => {
             let tier = if pct <= low_threshold {
                 BatteryTier::Low
             } else if pct <= 50 {
@@ -46,21 +69,22 @@ pub fn summarize(devices: &[BatteryDevice], low_threshold: u8) -> TraySummary {
             } else {
                 BatteryTier::Good
             };
-            (Some(pct), chg, tier)
+            (Some(pct), chg, tier, Some(d.id.clone()))
         }
-        None => (None, false, BatteryTier::Idle),
+        None => (None, false, BatteryTier::Idle, None),
     };
 
-    let tooltip = format_tooltip(devices);
+    let tooltip = format_tooltip(devices, pinned_device_id);
     TraySummary {
         percent,
         charging,
         tier,
         tooltip,
+        active_device_id,
     }
 }
 
-fn format_tooltip(devices: &[BatteryDevice]) -> String {
+fn format_tooltip(devices: &[BatteryDevice], pinned_device_id: Option<&str>) -> String {
     let mut lines = vec!["cuagear".to_string()];
     for d in devices {
         if d.power == PowerState::Disconnected {
@@ -76,7 +100,12 @@ fn format_tooltip(devices: &[BatteryDevice]) -> String {
             PowerState::Sleep => " (ngủ)",
             PowerState::Discharging | PowerState::Disconnected => "",
         };
-        lines.push(format!("{}: {pct}{suffix}", d.name));
+        let pin = if pinned_device_id == Some(d.id.as_str()) {
+            " ★"
+        } else {
+            ""
+        };
+        lines.push(format!("{}: {pct}{suffix}{pin}", d.name));
     }
     let full = lines.join("\n");
     truncate_utf16(&full, 127)
@@ -158,5 +187,29 @@ mod tests {
         assert_eq!(s.percent, Some(100));
         assert!(!s.charging);
         assert_eq!(s.tier, BatteryTier::Good);
+    }
+
+    #[test]
+    fn summarize_for_pinned_device_overrides_lowest_active() {
+        let devices = [
+            dev("g703", Some(94), PowerState::Discharging),
+            dev("monsgeek-m1w", Some(32), PowerState::Discharging),
+        ];
+        // Auto picks lowest (32%)
+        assert_eq!(summarize_for(&devices, 20, None).percent, Some(32));
+        // Pinning g703 shows 94% Good
+        let pinned = summarize_for(&devices, 20, Some("g703"));
+        assert_eq!(pinned.percent, Some(94));
+        assert_eq!(pinned.tier, BatteryTier::Good);
+        assert_eq!(pinned.active_device_id.as_deref(), Some("g703"));
+
+        // Pinning a sleeping device shows Idle (does not silently jump to G703)
+        let sleeping = [
+            dev("g703", Some(94), PowerState::Discharging),
+            dev("monsgeek-m1w", Some(32), PowerState::Sleep),
+        ];
+        let pinned_sleep = summarize_for(&sleeping, 20, Some("monsgeek-m1w"));
+        assert_eq!(pinned_sleep.percent, None);
+        assert_eq!(pinned_sleep.tier, BatteryTier::Idle);
     }
 }

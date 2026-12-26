@@ -58,6 +58,8 @@ pub enum WorkerCmd {
     SetAudioOutput(String),
     SetAudioInput(String),
     ToggleHfpGuard,
+    ToggleTrayPin(String),
+    SetTrayDevice(Option<String>),
     Shutdown,
 }
 
@@ -363,6 +365,34 @@ impl AppController {
                             debug,
                         );
                     }
+                    Ok(WorkerCmd::ToggleTrayPin(dev_id)) => {
+                        let cur = effective_config(&base_cfg, &ui_state, hfp_paused_for_session)
+                            .tray_device;
+                        ui_state.tray_device = if cur.as_deref() == Some(dev_id.as_str()) {
+                            Some(String::new()) // trở về Tự động (thấp nhất)
+                        } else {
+                            Some(dev_id)
+                        };
+                        save_ui_state(&ui_state);
+                        update_tray_pin_snapshot(
+                            &ctrl_bg,
+                            hwnd_raw,
+                            &base_cfg,
+                            &ui_state,
+                            hfp_paused_for_session,
+                        );
+                    }
+                    Ok(WorkerCmd::SetTrayDevice(dev_id)) => {
+                        ui_state.tray_device = Some(dev_id.unwrap_or_default());
+                        save_ui_state(&ui_state);
+                        update_tray_pin_snapshot(
+                            &ctrl_bg,
+                            hwnd_raw,
+                            &base_cfg,
+                            &ui_state,
+                            hfp_paused_for_session,
+                        );
+                    }
                 }
             }
         });
@@ -408,6 +438,26 @@ fn maybe_reload_config(base_cfg: &mut Config, cfg_mtime: &mut Option<SystemTime>
             .map(|s| config::parse_config(&s))
             .unwrap_or_default();
     }
+}
+
+fn update_tray_pin_snapshot(
+    ctrl: &AppController,
+    hwnd_raw: isize,
+    base_cfg: &Config,
+    ui_state: &UiState,
+    hfp_paused_for_session: bool,
+) {
+    let eff = effective_config(base_cfg, ui_state, hfp_paused_for_session);
+    if let Ok(mut snap) = ctrl.snapshot.lock() {
+        snap.tray = tray_summary::summarize_for(
+            &snap.devices,
+            eff.low_battery_pct,
+            eff.tray_device.as_deref(),
+        );
+        snap.config = eff;
+        snap.ui_state = ui_state.clone();
+    }
+    post_ui(hwnd_raw, WM_APP_REFRESH);
 }
 
 fn enforce_hfp(
@@ -549,7 +599,11 @@ fn run_full_refresh(
         eps = audio::list_endpoints().unwrap_or(eps);
     }
 
-    let tray = tray_summary::summarize(&devices, eff.low_battery_pct);
+    let tray = tray_summary::summarize_for(
+        &devices,
+        eff.low_battery_pct,
+        eff.tray_device.as_deref(),
+    );
     let new_alerts = alert_engine.evaluate(&devices, eff.low_battery_pct);
 
     if debug {
@@ -591,6 +645,7 @@ mod tests {
         let st = UiState {
             hfp_guard: Some(false),
             preferred_mic: None,
+            tray_device: None,
         };
         let eff = merge_config_with_state(&base, &st);
         assert_eq!(eff.low_battery_pct, 15);
@@ -602,6 +657,7 @@ mod tests {
         let mut st = UiState {
             hfp_guard: Some(true),
             preferred_mic: Some("LCS USB Audio".into()),
+            tray_device: None,
         };
         let mut paused = false;
         let hfp_ep = AudioEndpoint {

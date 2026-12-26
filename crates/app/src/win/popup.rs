@@ -1,20 +1,22 @@
 use std::cell::RefCell;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use cuagear_core::model::{AudioEndpoint, BatteryDevice, PowerState};
+use cuagear_core::model::{AudioEndpoint, BatteryDevice, DeviceKind, PowerState};
 use cuagear_core::tray_summary::BatteryTier;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_SIZE_U, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget,
+    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
+    IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -35,18 +37,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::PCWSTR;
+use windows_numerics::Vector2;
 
 use super::{is_dark_mode, wide};
 use crate::state::{AppController, AppSnapshot, WorkerCmd};
 
 const POPUP_CLASS: &str = "CuagearPopupWnd";
-pub const POPUP_WIDTH_DIP: f32 = 344.0;
+pub const POPUP_WIDTH_DIP: f32 = 348.0;
 const MAX_HEIGHT_DIP: f32 = 420.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopupAction {
     ToggleBtRadio,
     Refresh,
+    ToggleTrayPin(String),
     SetG703Dpi(u16),
     ToggleBtDevice {
         address: u64,
@@ -69,8 +73,11 @@ pub struct HitRegion {
 #[derive(Debug, Clone)]
 pub struct DeviceRowLayout {
     pub y: f32,
+    pub card_bottom: f32,
+    pub dpi_track: Option<(f32, f32, f32, f32)>,
     pub device: BatteryDevice,
     pub has_disconnect_btn: bool,
+    pub is_pinned: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -78,7 +85,8 @@ pub struct Layout {
     pub height: f32,
     pub hits: Vec<HitRegion>,
     pub device_rows: Vec<DeviceRowLayout>,
-    pub audio_divider_y: f32,
+    pub audio_header_y: f32,
+    pub audio_card_rect: Option<(f32, f32, f32, f32)>,
 }
 
 fn contains_ci(haystack: &str, needle: &str) -> bool {
@@ -105,9 +113,9 @@ pub fn compute_layout(snapshot: &AppSnapshot, width: f32) -> Layout {
     let mut hits = Vec::new();
     let mut device_rows = Vec::new();
 
-    // Header (y: 10..42)
+    // Header (y: 12..38)
     hits.push(HitRegion {
-        rect: (width - pad - 108.0, 12.0, width - pad - 34.0, 36.0),
+        rect: (width - pad - 110.0, 12.0, width - pad - 36.0, 36.0),
         action: PopupAction::ToggleBtRadio,
         label: if snapshot.bt_enabled {
             "BT: Bật".into()
@@ -117,105 +125,135 @@ pub fn compute_layout(snapshot: &AppSnapshot, width: f32) -> Layout {
         active: snapshot.bt_enabled,
     });
     hits.push(HitRegion {
-        rect: (width - pad - 28.0, 12.0, width - pad, 36.0),
+        rect: (width - pad - 30.0, 12.0, width - pad, 36.0),
         action: PopupAction::Refresh,
-        label: "↻".into(),
+        label: String::new(),
         active: false,
     });
 
-    let mut y = 50.0f32;
+    let mut y = 48.0f32;
+    let pinned_id = snapshot.config.tray_device.as_deref();
 
-    // Devices section — gắn nút "Ngắt" trực tiếp trên cùng hàng với thiết bị Bluetooth đang kết nối.
+    // Build combined device list (deduplicating connected BT devices already in snapshot.devices)
     let mut attached_bt_ids = Vec::new();
+    let mut render_devices: Vec<(BatteryDevice, Option<(u64, String)>)> = Vec::new();
     for dev in &snapshot.devices {
         if dev.power == PowerState::Disconnected {
             continue;
         }
-        let bt_match = if dev.is_bluetooth {
+        let bt_info = if dev.is_bluetooth {
             snapshot
                 .bt_devices
                 .iter()
                 .find(|b| b.connected && b.id == dev.id)
+                .map(|b| {
+                    attached_bt_ids.push(b.id.clone());
+                    (b.address, b.name.clone())
+                })
         } else {
             None
         };
-        let has_disconnect_btn = bt_match.is_some();
-        device_rows.push(DeviceRowLayout {
-            y,
-            device: dev.clone(),
-            has_disconnect_btn,
+        render_devices.push((dev.clone(), bt_info));
+    }
+    for bt in snapshot
+        .bt_devices
+        .iter()
+        .filter(|b| b.connected && !attached_bt_ids.contains(&b.id))
+    {
+        render_devices.push((
+            BatteryDevice {
+                id: bt.id.clone(),
+                name: bt.name.clone(),
+                kind: DeviceKind::Audio,
+                percent: bt.battery_pct,
+                power: PowerState::Discharging,
+                dpi: None,
+                is_bluetooth: true,
+            },
+            Some((bt.address, bt.name.clone())),
+        ));
+    }
+
+    // Compact device cards when >2 devices so footer always fits inside MAX_HEIGHT_DIP
+    let compact = render_devices.len() > 2;
+    let base_card_h = if compact { 44.0 } else { 52.0 };
+    let card_gap = if compact { 6.0 } else { 8.0 };
+
+    for (dev, bt_info) in render_devices {
+        let has_dpi = dev.dpi.is_some();
+        let card_h = if has_dpi { base_card_h + 32.0 } else { base_card_h };
+        let card_top = y;
+        let card_bottom = card_top + card_h;
+        let is_pinned = pinned_id == Some(dev.id.as_str());
+        let has_disconnect_btn = bt_info.is_some();
+
+        // Clickable device header to pin/unpin battery on tray icon
+        let pin_right = if has_disconnect_btn {
+            width - pad - 60.0
+        } else {
+            width - pad - 6.0
+        };
+        hits.push(HitRegion {
+            rect: (pad + 4.0, card_top + 4.0, pin_right, card_top + 30.0),
+            action: PopupAction::ToggleTrayPin(dev.id.clone()),
+            label: dev.name.clone(),
+            active: is_pinned,
         });
-        if let Some(bt) = bt_match {
-            attached_bt_ids.push(bt.id.clone());
+
+        if let Some((addr, name)) = bt_info {
             hits.push(HitRegion {
-                rect: (width - pad - 48.0, y - 1.0, width - pad, y + 19.0),
+                rect: (width - pad - 54.0, card_top + 7.0, width - pad - 8.0, card_top + 27.0),
                 action: PopupAction::ToggleBtDevice {
-                    address: bt.address,
-                    name: bt.name.clone(),
+                    address: addr,
+                    name,
                     connect: false,
                 },
                 label: "Ngắt".into(),
                 active: false,
             });
         }
-        y += 38.0;
 
-        if let Some(ref dpi) = dev.dpi {
-            let mut x = pad + 40.0;
-            for &preset in dpi.presets.iter().take(4) {
-                let chip_w = 54.0;
+        let dpi_track = if let Some(ref dpi) = dev.dpi {
+            let track_top = card_top + base_card_h - 4.0;
+            let track_bottom = track_top + 26.0;
+            let track_left = pad + 44.0;
+            let track_right = width - pad - 10.0;
+            let count = dpi.presets.len().clamp(1, 4);
+            let seg_w = (track_right - track_left - 4.0) / count as f32;
+            for (i, &preset) in dpi.presets.iter().take(4).enumerate() {
+                let l = track_left + 2.0 + i as f32 * seg_w;
+                let r = l + seg_w;
                 hits.push(HitRegion {
-                    rect: (x, y - 2.0, x + chip_w, y + 20.0),
+                    rect: (l, track_top + 2.0, r, track_bottom - 2.0),
                     action: PopupAction::SetG703Dpi(preset),
                     label: preset.to_string(),
                     active: dpi.current == preset,
                 });
-                x += chip_w + 6.0;
             }
-            y += 28.0;
-        }
-    }
+            Some((track_left, track_top, track_right, track_bottom))
+        } else {
+            None
+        };
 
-    // Nếu có thiết bị BT đang kết nối nhưng chưa nằm trong snapshot.devices (vd. test unit chỉ truyền bt_devices)
-    for bt in snapshot
-        .bt_devices
-        .iter()
-        .filter(|b| b.connected && !attached_bt_ids.contains(&b.id))
-    {
         device_rows.push(DeviceRowLayout {
-            y,
-            device: BatteryDevice {
-                id: bt.id.clone(),
-                name: bt.name.clone(),
-                kind: cuagear_core::model::DeviceKind::Audio,
-                percent: bt.battery_pct,
-                power: PowerState::Discharging,
-                dpi: None,
-                is_bluetooth: true,
-            },
-            has_disconnect_btn: true,
+            y: card_top,
+            card_bottom,
+            dpi_track,
+            device: dev,
+            has_disconnect_btn,
+            is_pinned,
         });
-        hits.push(HitRegion {
-            rect: (width - pad - 48.0, y - 1.0, width - pad, y + 19.0),
-            action: PopupAction::ToggleBtDevice {
-                address: bt.address,
-                name: bt.name.clone(),
-                connect: false,
-            },
-            label: "Ngắt".into(),
-            active: false,
-        });
-        y += 38.0;
+        y = card_bottom + card_gap;
     }
 
     if device_rows.is_empty() {
-        y += 26.0;
+        y += 32.0;
     }
 
-    let audio_divider_y = y + 4.0;
-    y += 14.0;
+    // Audio section
+    let audio_header_y = y + 2.0;
+    y += 22.0;
 
-    // Audio outputs: lọc hidden_audio, đưa preferred & default lên đầu, giới hạn số dòng để không bao giờ cắt mất hàng Mic/HFP dưới cùng.
     let mut outputs: Vec<AudioEndpoint> = snapshot
         .audio_endpoints
         .iter()
@@ -239,23 +277,29 @@ pub fn compute_layout(snapshot: &AppSnapshot, width: f32) -> Layout {
         (!e.is_default, pref_idx, e.name.clone())
     });
 
-    // Dành sẵn 20 DIP tiêu đề Audio + 44 DIP hàng Mic/HFP + padding dưới cùng.
-    let footer_reserve = 20.0 + 44.0;
-    let max_output_rows = (((MAX_HEIGHT_DIP - (y + footer_reserve)) / 30.0).floor() as usize).clamp(1, 4);
+    // Reserve footer (Mic + HFP Guard row = 42 DIP + bottom pad 12 DIP)
+    let row_h = 28.0f32;
+    let footer_reserve = 52.0f32;
+    let max_output_rows = (((MAX_HEIGHT_DIP - (y + footer_reserve)) / row_h).floor() as usize).clamp(1, 4);
     outputs.truncate(max_output_rows);
 
-    y += 20.0;
-    for ep in &outputs {
-        hits.push(HitRegion {
-            rect: (pad, y, width - pad, y + 26.0),
-            action: PopupAction::SetAudioOutput(ep.id.clone()),
-            label: ep.name.clone(),
-            active: ep.is_default,
-        });
-        y += 30.0;
-    }
+    let audio_card_rect = if !outputs.is_empty() {
+        let top = y;
+        for ep in &outputs {
+            hits.push(HitRegion {
+                rect: (pad + 4.0, y + 2.0, width - pad - 4.0, y + row_h - 2.0),
+                action: PopupAction::SetAudioOutput(ep.id.clone()),
+                label: ep.name.clone(),
+                active: ep.is_default,
+            });
+            y += row_h;
+        }
+        Some((pad, top, width - pad, y))
+    } else {
+        None
+    };
 
-    // Mic & HFP Guard row — luôn nằm gọn bên trong MAX_HEIGHT_DIP.
+    // Footer: Mic + HFP Guard
     let inputs: Vec<AudioEndpoint> = snapshot
         .audio_endpoints
         .iter()
@@ -270,7 +314,7 @@ pub fn compute_layout(snapshot: &AppSnapshot, width: f32) -> Layout {
         .cloned()
         .collect();
 
-    y += 6.0;
+    y += 10.0;
     let active_mic = inputs.iter().find(|e| e.is_default).or(inputs.first());
     if let Some(mic) = active_mic {
         let next_mic = if inputs.len() > 1 {
@@ -280,29 +324,26 @@ pub fn compute_layout(snapshot: &AppSnapshot, width: f32) -> Layout {
             mic.id.clone()
         };
         hits.push(HitRegion {
-            rect: (pad, y, width - pad - 104.0, y + 26.0),
+            rect: (pad, y, width - pad - 106.0, y + 28.0),
             action: PopupAction::SetAudioInput(next_mic),
-            label: format!("Mic: {}", short_audio_name(&mic.name)),
+            label: short_audio_name(&mic.name),
             active: false,
         });
     }
     hits.push(HitRegion {
-        rect: (width - pad - 98.0, y, width - pad, y + 26.0),
+        rect: (width - pad - 100.0, y, width - pad, y + 28.0),
         action: PopupAction::ToggleHfpGuard,
-        label: if snapshot.config.hfp_guard {
-            "Chặn HFP ✓".into()
-        } else {
-            "Chặn HFP".into()
-        },
+        label: "Chặn HFP".into(),
         active: snapshot.config.hfp_guard,
     });
-    y += 38.0;
+    y += 40.0;
 
     Layout {
-        height: y.clamp(160.0, MAX_HEIGHT_DIP),
+        height: y.clamp(170.0, MAX_HEIGHT_DIP),
         hits,
         device_rows,
-        audio_divider_y,
+        audio_header_y,
+        audio_card_rect,
     }
 }
 
@@ -334,13 +375,20 @@ fn short_audio_name(name: &str) -> String {
 }
 
 struct Palette {
-    bg: D2D1_COLOR_F,
+    canvas: D2D1_COLOR_F,
     card: D2D1_COLOR_F,
-    card_hover: D2D1_COLOR_F,
+    card_border: D2D1_COLOR_F,
+    outer_border: D2D1_COLOR_F,
+    pill: D2D1_COLOR_F,
+    pill_hover: D2D1_COLOR_F,
+    track: D2D1_COLOR_F,
     accent: D2D1_COLOR_F,
+    accent_soft: D2D1_COLOR_F,
+    accent_border: D2D1_COLOR_F,
+    green: D2D1_COLOR_F,
+    green_soft: D2D1_COLOR_F,
     text: D2D1_COLOR_F,
     muted: D2D1_COLOR_F,
-    divider: D2D1_COLOR_F,
     bar_bg: D2D1_COLOR_F,
 }
 
@@ -356,26 +404,239 @@ fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
 fn palette(dark: bool) -> Palette {
     if dark {
         Palette {
-            bg: rgba(28, 28, 30, 1.0),
-            card: rgba(44, 44, 48, 1.0),
-            card_hover: rgba(58, 58, 64, 1.0),
-            accent: rgba(59, 130, 246, 1.0),
-            text: rgba(244, 244, 245, 1.0),
-            muted: rgba(161, 161, 170, 1.0),
-            divider: rgba(63, 63, 70, 0.7),
-            bar_bg: rgba(63, 63, 70, 1.0),
+            canvas: rgba(24, 25, 28, 1.0),
+            card: rgba(35, 37, 42, 1.0),
+            card_border: rgba(255, 255, 255, 0.07),
+            outer_border: rgba(255, 255, 255, 0.10),
+            pill: rgba(46, 49, 56, 1.0),
+            pill_hover: rgba(58, 62, 71, 1.0),
+            track: rgba(24, 25, 28, 1.0),
+            accent: rgba(96, 165, 250, 1.0),
+            accent_soft: rgba(59, 130, 246, 0.20),
+            accent_border: rgba(96, 165, 250, 0.45),
+            green: rgba(52, 211, 153, 1.0),
+            green_soft: rgba(16, 185, 129, 0.18),
+            text: rgba(244, 244, 246, 1.0),
+            muted: rgba(156, 163, 175, 1.0),
+            bar_bg: rgba(55, 58, 67, 1.0),
         }
     } else {
         Palette {
-            bg: rgba(249, 249, 251, 1.0),
-            card: rgba(235, 236, 240, 1.0),
-            card_hover: rgba(222, 224, 230, 1.0),
+            canvas: rgba(243, 244, 246, 1.0),
+            card: rgba(255, 255, 255, 1.0),
+            card_border: rgba(15, 23, 42, 0.07),
+            outer_border: rgba(15, 23, 42, 0.10),
+            pill: rgba(235, 237, 242, 1.0),
+            pill_hover: rgba(224, 227, 234, 1.0),
+            track: rgba(238, 240, 244, 1.0),
             accent: rgba(37, 99, 235, 1.0),
-            text: rgba(24, 24, 27, 1.0),
-            muted: rgba(113, 113, 122, 1.0),
-            divider: rgba(212, 212, 216, 0.9),
-            bar_bg: rgba(212, 212, 216, 1.0),
+            accent_soft: rgba(37, 99, 235, 0.10),
+            accent_border: rgba(37, 99, 235, 0.30),
+            green: rgba(21, 128, 61, 1.0),
+            green_soft: rgba(22, 163, 74, 0.12),
+            text: rgba(17, 24, 39, 1.0),
+            muted: rgba(107, 114, 128, 1.0),
+            bar_bg: rgba(226, 232, 240, 1.0),
         }
+    }
+}
+
+unsafe fn draw_device_icon(
+    rt: &ID2D1HwndRenderTarget,
+    kind: DeviceKind,
+    x: f32,
+    y: f32,
+    brush: &ID2D1SolidColorBrush,
+) {
+    // SAFETY: Caller đang nằm trong cặp BeginDraw/EndDraw.
+    unsafe {
+        match kind {
+            DeviceKind::Mouse => {
+                let body = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: x + 3.0,
+                        top: y + 1.0,
+                        right: x + 13.0,
+                        bottom: y + 15.0,
+                    },
+                    radiusX: 5.0,
+                    radiusY: 5.0,
+                };
+                rt.DrawRoundedRectangle(&body, brush, 1.35, None);
+                rt.DrawLine(
+                    Vector2::new(x + 8.0, y + 4.0),
+                    Vector2::new(x + 8.0, y + 7.5),
+                    brush,
+                    1.5,
+                    None,
+                );
+            }
+            DeviceKind::Keyboard => {
+                let frame = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: x + 1.0,
+                        top: y + 3.0,
+                        right: x + 15.0,
+                        bottom: y + 13.0,
+                    },
+                    radiusX: 2.5,
+                    radiusY: 2.5,
+                };
+                rt.DrawRoundedRectangle(&frame, brush, 1.35, None);
+                for kx in [4.0, 7.0, 10.0, 12.5] {
+                    rt.FillRectangle(
+                        &D2D_RECT_F {
+                            left: x + kx - 0.8,
+                            top: y + 6.0,
+                            right: x + kx + 0.8,
+                            bottom: y + 7.6,
+                        },
+                        brush,
+                    );
+                }
+                rt.DrawLine(
+                    Vector2::new(x + 4.5, y + 10.2),
+                    Vector2::new(x + 11.5, y + 10.2),
+                    brush,
+                    1.4,
+                    None,
+                );
+            }
+            DeviceKind::Audio | DeviceKind::Other => {
+                let band = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: x + 2.5,
+                        top: y + 2.0,
+                        right: x + 13.5,
+                        bottom: y + 11.0,
+                    },
+                    radiusX: 5.5,
+                    radiusY: 5.5,
+                };
+                rt.DrawRoundedRectangle(&band, brush, 1.35, None);
+                let lcup = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: x + 1.5,
+                        top: y + 8.0,
+                        right: x + 5.0,
+                        bottom: y + 14.0,
+                    },
+                    radiusX: 1.5,
+                    radiusY: 1.5,
+                };
+                let rcup = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: x + 11.0,
+                        top: y + 8.0,
+                        right: x + 14.5,
+                        bottom: y + 14.0,
+                    },
+                    radiusX: 1.5,
+                    radiusY: 1.5,
+                };
+                rt.FillRoundedRectangle(&lcup, brush);
+                rt.FillRoundedRectangle(&rcup, brush);
+            }
+        }
+    }
+}
+
+unsafe fn draw_refresh_icon(
+    rt: &ID2D1HwndRenderTarget,
+    cx: f32,
+    cy: f32,
+    brush: &ID2D1SolidColorBrush,
+) {
+    // SAFETY: Vẽ vòng tròn làm mới + mũi tên gọn bằng đường gấp khúc Direct2D.
+    unsafe {
+        let r = 5.0;
+        let ring = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: cx - r,
+                top: cy - r,
+                right: cx + r,
+                bottom: cy + r,
+            },
+            radiusX: r,
+            radiusY: r,
+        };
+        rt.DrawRoundedRectangle(&ring, brush, 1.4, None);
+        // Mũi tên nhỏ phía trên phải
+        rt.DrawLine(
+            Vector2::new(cx + 2.5, cy - 5.8),
+            Vector2::new(cx + 5.2, cy - 2.6),
+            brush,
+            1.4,
+            None,
+        );
+        rt.DrawLine(
+            Vector2::new(cx + 1.8, cy - 2.4),
+            Vector2::new(cx + 5.2, cy - 2.6),
+            brush,
+            1.4,
+            None,
+        );
+    }
+}
+
+unsafe fn draw_mic_icon(
+    rt: &ID2D1HwndRenderTarget,
+    x: f32,
+    y: f32,
+    brush: &ID2D1SolidColorBrush,
+) {
+    // SAFETY: Vẽ biểu tượng micro tối giản.
+    unsafe {
+        let cap = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: x + 4.5,
+                top: y + 1.5,
+                right: x + 9.5,
+                bottom: y + 8.5,
+            },
+            radiusX: 2.5,
+            radiusY: 2.5,
+        };
+        rt.DrawRoundedRectangle(&cap, brush, 1.3, None);
+        rt.DrawLine(
+            Vector2::new(x + 7.0, y + 10.5),
+            Vector2::new(x + 7.0, y + 13.0),
+            brush,
+            1.3,
+            None,
+        );
+        rt.DrawLine(
+            Vector2::new(x + 4.5, y + 13.0),
+            Vector2::new(x + 9.5, y + 13.0),
+            brush,
+            1.3,
+            None,
+        );
+    }
+}
+
+unsafe fn draw_check_icon(
+    rt: &ID2D1HwndRenderTarget,
+    x: f32,
+    y: f32,
+    brush: &ID2D1SolidColorBrush,
+) {
+    // SAFETY: Vẽ dấu tích vector sắc nét.
+    unsafe {
+        rt.DrawLine(
+            Vector2::new(x, y + 4.0),
+            Vector2::new(x + 3.2, y + 7.2),
+            brush,
+            1.7,
+            None,
+        );
+        rt.DrawLine(
+            Vector2::new(x + 3.2, y + 7.2),
+            Vector2::new(x + 9.2, y + 1.2),
+            brush,
+            1.7,
+            None,
+        );
     }
 }
 
@@ -383,12 +644,15 @@ struct PopupInner {
     controller: Arc<AppController>,
     d2d: ID2D1Factory,
     fmt_title: IDWriteTextFormat,
+    fmt_bold: IDWriteTextFormat,
     fmt_body: IDWriteTextFormat,
     fmt_small: IDWriteTextFormat,
+    fmt_tiny: IDWriteTextFormat,
     target: Option<ID2D1HwndRenderTarget>,
     layout: Layout,
     hover_idx: Option<usize>,
     dark: bool,
+    last_hide: Option<Instant>,
 }
 
 impl PopupInner {
@@ -401,15 +665,10 @@ impl PopupInner {
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
             .map_err(|e| format!("DWriteCreateFactory lỗi: {e}"))?;
 
-        let make_fmt = |size: f32, bold: bool| -> Result<IDWriteTextFormat, String> {
-            let font = wide("Segoe UI");
+        let make_fmt = |size: f32, weight| -> Result<IDWriteTextFormat, String> {
+            let font = wide("Segoe UI Variable Text");
             let locale = wide("vi-VN");
-            let weight = if bold {
-                DWRITE_FONT_WEIGHT_SEMI_BOLD
-            } else {
-                DWRITE_FONT_WEIGHT_NORMAL
-            };
-            // SAFETY: Chuỗi wide kết thúc bằng 0, factory hợp lệ.
+            // SAFETY: Chuỗi wide kết thúc bằng 0; DirectWrite tự fallback sang Segoe UI nếu thiếu Variable font.
             let fmt = unsafe {
                 dwrite.CreateTextFormat(
                     PCWSTR(font.as_ptr()),
@@ -422,7 +681,7 @@ impl PopupInner {
                 )
             }
             .map_err(|e| format!("CreateTextFormat lỗi: {e}"))?;
-            // SAFETY: Cấu hình canh giữa dọc và không xuống dòng.
+            // SAFETY: Canh giữa dọc và không xuống dòng.
             unsafe {
                 let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                 let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -430,9 +689,11 @@ impl PopupInner {
             Ok(fmt)
         };
 
-        let fmt_title = make_fmt(14.0, true)?;
-        let fmt_body = make_fmt(12.5, false)?;
-        let fmt_small = make_fmt(11.0, false)?;
+        let fmt_title = make_fmt(14.5, DWRITE_FONT_WEIGHT_BOLD)?;
+        let fmt_bold = make_fmt(12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
+        let fmt_body = make_fmt(12.0, DWRITE_FONT_WEIGHT_NORMAL)?;
+        let fmt_small = make_fmt(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
+        let fmt_tiny = make_fmt(10.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
         let snap = controller.snapshot();
         let layout = compute_layout(&snap, POPUP_WIDTH_DIP);
 
@@ -440,12 +701,15 @@ impl PopupInner {
             controller,
             d2d,
             fmt_title,
+            fmt_bold,
             fmt_body,
             fmt_small,
+            fmt_tiny,
             target: None,
             layout,
             hover_idx: None,
             dark: is_dark_mode(),
+            last_hide: None,
         })
     }
 
@@ -477,7 +741,20 @@ impl PopupInner {
 
     fn paint(&mut self, hwnd: HWND) {
         let snap = self.controller.snapshot();
-        self.dark = is_dark_mode();
+        let now_dark = is_dark_mode();
+        if now_dark != self.dark {
+            self.dark = now_dark;
+            let dark_val: i32 = i32::from(self.dark);
+            // SAFETY: Đồng bộ dark mode khung DWM khi người dùng đổi theme Windows.
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    std::ptr::from_ref(&dark_val).cast(),
+                    size_of_val(&dark_val) as u32,
+                );
+            }
+        }
         self.layout = compute_layout(&snap, POPUP_WIDTH_DIP);
 
         // SAFETY: Lấy DPI cửa sổ để quy đổi DIP sang pixel.
@@ -491,25 +768,33 @@ impl PopupInner {
         };
         let pal = palette(self.dark);
 
-        // SAFETY: Mọi lời gọi vẽ Direct2D nằm trong cặp BeginDraw / EndDraw trên cùng luồng STA.
+        // SAFETY: Mọi lời gọi vẽ Direct2D nằm trong cặp BeginDraw / EndDraw trên luồng STA.
         unsafe {
             rt.SetDpi(dpi, dpi);
             rt.BeginDraw();
-            rt.Clear(Some(&pal.bg));
+            rt.Clear(Some(&pal.canvas));
 
-            let Ok(br_text) = rt.CreateSolidColorBrush(&pal.text, None) else {
-                let _ = rt.EndDraw(None, None);
-                return;
-            };
-            let Ok(br_muted) = rt.CreateSolidColorBrush(&pal.muted, None) else {
-                let _ = rt.EndDraw(None, None);
-                return;
-            };
             let Ok(br_card) = rt.CreateSolidColorBrush(&pal.card, None) else {
                 let _ = rt.EndDraw(None, None);
                 return;
             };
-            let Ok(br_hover) = rt.CreateSolidColorBrush(&pal.card_hover, None) else {
+            let Ok(br_border) = rt.CreateSolidColorBrush(&pal.card_border, None) else {
+                let _ = rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(br_outer) = rt.CreateSolidColorBrush(&pal.outer_border, None) else {
+                let _ = rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(br_pill) = rt.CreateSolidColorBrush(&pal.pill, None) else {
+                let _ = rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(br_hover) = rt.CreateSolidColorBrush(&pal.pill_hover, None) else {
+                let _ = rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(br_track) = rt.CreateSolidColorBrush(&pal.track, None) else {
                 let _ = rt.EndDraw(None, None);
                 return;
             };
@@ -517,7 +802,27 @@ impl PopupInner {
                 let _ = rt.EndDraw(None, None);
                 return;
             };
-            let Ok(br_div) = rt.CreateSolidColorBrush(&pal.divider, None) else {
+            let Ok(br_accent_soft) = rt.CreateSolidColorBrush(&pal.accent_soft, None) else {
+                let _ = rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(br_accent_border) = rt.CreateSolidColorBrush(&pal.accent_border, None) else {
+                let _ = rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(br_green) = rt.CreateSolidColorBrush(&pal.green, None) else {
+                let _ = rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(br_green_soft) = rt.CreateSolidColorBrush(&pal.green_soft, None) else {
+                let _ = rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(br_text) = rt.CreateSolidColorBrush(&pal.text, None) else {
+                let _ = rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(br_muted) = rt.CreateSolidColorBrush(&pal.muted, None) else {
                 let _ = rt.EndDraw(None, None);
                 return;
             };
@@ -529,7 +834,7 @@ impl PopupInner {
             let draw_text = |text: &str,
                              fmt: &IDWriteTextFormat,
                              rect: D2D_RECT_F,
-                             brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+                             brush: &ID2D1SolidColorBrush,
                              align| {
                 let _ = fmt.SetTextAlignment(align);
                 let w: Vec<u16> = text.encode_utf16().collect();
@@ -543,100 +848,186 @@ impl PopupInner {
                 );
             };
 
-            // Title
+            // Header title
             draw_text(
                 "cuagear",
                 &self.fmt_title,
                 D2D_RECT_F {
-                    left: 14.0,
+                    left: 16.0,
                     top: 10.0,
-                    right: 160.0,
+                    right: 140.0,
                     bottom: 38.0,
                 },
                 &br_text,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
             );
-            rt.FillRectangle(
-                &D2D_RECT_F {
-                    left: 14.0,
-                    top: 43.0,
-                    right: POPUP_WIDTH_DIP - 14.0,
-                    bottom: 44.0,
-                },
-                &br_div,
-            );
 
-            // Devices
+            // Device cards
             if self.layout.device_rows.is_empty() {
                 draw_text(
                     "Chưa thấy thiết bị pin đang kết nối",
-                    &self.fmt_small,
+                    &self.fmt_body,
                     D2D_RECT_F {
-                        left: 14.0,
+                        left: 16.0,
                         top: 52.0,
-                        right: POPUP_WIDTH_DIP - 14.0,
-                        bottom: 74.0,
+                        right: POPUP_WIDTH_DIP - 16.0,
+                        bottom: 76.0,
                     },
                     &br_muted,
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                 );
             }
+
             for row in &self.layout.device_rows {
                 let d = &row.device;
                 let sleeping = d.power == PowerState::Sleep;
+                let card_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 14.0,
+                        top: row.y,
+                        right: POPUP_WIDTH_DIP - 14.0,
+                        bottom: row.card_bottom,
+                    },
+                    radiusX: 10.0,
+                    radiusY: 10.0,
+                };
+                rt.FillRoundedRectangle(&card_rr, &br_card);
+                let border_brush = if row.is_pinned {
+                    &br_accent_border
+                } else {
+                    &br_border
+                };
+                rt.DrawRoundedRectangle(&card_rr, border_brush, 1.0, None);
+
+                // Subtle hover highlight on clickable device header
+                let header_hovered = self.hover_idx.is_some_and(|i| {
+                    matches!(
+                        &self.layout.hits[i].action,
+                        PopupAction::ToggleTrayPin(id) if id == &d.id
+                    )
+                });
+                if header_hovered {
+                    let h_rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: 17.0,
+                            top: row.y + 3.0,
+                            right: POPUP_WIDTH_DIP - 17.0,
+                            bottom: row.y + 30.0,
+                        },
+                        radiusX: 7.0,
+                        radiusY: 7.0,
+                    };
+                    rt.FillRoundedRectangle(&h_rr, &br_accent_soft);
+                }
+
+                // Vector device icon
+                let icon_brush = if sleeping {
+                    &br_muted
+                } else if row.is_pinned {
+                    &br_accent
+                } else {
+                    &br_text
+                };
+                draw_device_icon(&rt, d.kind, 24.0, row.y + 9.0, icon_brush);
+
+                // Device name
                 let name_brush = if sleeping { &br_muted } else { &br_text };
                 let right_edge = if row.has_disconnect_btn {
-                    POPUP_WIDTH_DIP - 68.0
+                    POPUP_WIDTH_DIP - 74.0
                 } else {
-                    POPUP_WIDTH_DIP - 14.0
+                    POPUP_WIDTH_DIP - 24.0
                 };
                 draw_text(
                     &d.name,
-                    &self.fmt_body,
+                    &self.fmt_bold,
                     D2D_RECT_F {
-                        left: 14.0,
-                        top: row.y,
-                        right: right_edge - 62.0,
-                        bottom: row.y + 18.0,
+                        left: 46.0,
+                        top: row.y + 6.0,
+                        right: right_edge - 92.0,
+                        bottom: row.y + 28.0,
                     },
                     name_brush,
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                 );
-                let pct_label = match (d.percent, d.power) {
-                    (Some(p), PowerState::Charging) => format!("⚡ {p}%"),
-                    (Some(p), PowerState::Full) => format!("✓ {p}%"),
-                    (Some(p), PowerState::Sleep) => format!("{p}% ngủ"),
-                    (Some(p), _) => format!("{p}%"),
-                    (None, PowerState::Sleep) => "ngủ".into(),
-                    (None, _) => "--".into(),
+
+                // Pinned-to-tray pill badge or status pill (Đang sạc / Đầy / Ngủ)
+                let status_badge: Option<(&str, bool)> = if row.is_pinned {
+                    Some(("Ghim", true))
+                } else {
+                    match d.power {
+                        PowerState::Charging => Some(("Sạc", false)),
+                        PowerState::Full => Some(("Đầy", false)),
+                        PowerState::Sleep => Some(("Ngủ", false)),
+                        _ => None,
+                    }
+                };
+                if let Some((badge_txt, is_pin_badge)) = status_badge {
+                    let bw = 38.0;
+                    let br = right_edge - 40.0;
+                    let bl = br - bw;
+                    let b_rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: bl,
+                            top: row.y + 8.5,
+                            right: br,
+                            bottom: row.y + 25.5,
+                        },
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    };
+                    let (bg_b, fg_b) = if is_pin_badge {
+                        (&br_accent_soft, &br_accent)
+                    } else if matches!(d.power, PowerState::Charging | PowerState::Full) {
+                        (&br_green_soft, &br_green)
+                    } else {
+                        (&br_pill, &br_muted)
+                    };
+                    rt.FillRoundedRectangle(&b_rr, bg_b);
+                    draw_text(
+                        badge_txt,
+                        &self.fmt_tiny,
+                        b_rr.rect,
+                        fg_b,
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                    );
+                }
+
+                // Percentage numeral
+                let pct_label = match d.percent {
+                    Some(p) => format!("{p}%"),
+                    None => "--".into(),
                 };
                 draw_text(
                     &pct_label,
-                    &self.fmt_body,
+                    &self.fmt_bold,
                     D2D_RECT_F {
-                        left: right_edge - 76.0,
-                        top: row.y,
+                        left: right_edge - 42.0,
+                        top: row.y + 6.0,
                         right: right_edge,
-                        bottom: row.y + 18.0,
+                        bottom: row.y + 28.0,
                     },
                     name_brush,
                     DWRITE_TEXT_ALIGNMENT_TRAILING,
                 );
 
-                // Progress bar
-                let bar_y = row.y + 22.0;
-                let bar_w = POPUP_WIDTH_DIP - 28.0;
-                let bar_bg_rr = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: 14.0,
-                        top: bar_y,
-                        right: 14.0 + bar_w,
-                        bottom: bar_y + 6.0,
+                // Slim battery bar (4px height, crisp rounded caps)
+                let bar_y = row.y + 33.0;
+                let bar_l = 24.0;
+                let bar_r = POPUP_WIDTH_DIP - 24.0;
+                let bar_w = bar_r - bar_l;
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: bar_l,
+                            top: bar_y,
+                            right: bar_r,
+                            bottom: bar_y + 4.5,
+                        },
+                        radiusX: 2.25,
+                        radiusY: 2.25,
                     },
-                    radiusX: 3.0,
-                    radiusY: 3.0,
-                };
-                rt.FillRoundedRectangle(&bar_bg_rr, &br_bar_bg);
+                    &br_bar_bg,
+                );
 
                 if let Some(p) = d.percent {
                     let tier = if sleeping {
@@ -650,116 +1041,288 @@ impl PopupInner {
                     };
                     let (r, g, b) = super::tray::tier_color_rgb(tier);
                     if let Ok(br_fill) = rt.CreateSolidColorBrush(&rgba(r, g, b, 1.0), None) {
-                        let fill_w = (bar_w * (p.min(100) as f32 / 100.0)).max(4.0);
-                        let fill_rr = D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: 14.0,
-                                top: bar_y,
-                                right: 14.0 + fill_w,
-                                bottom: bar_y + 6.0,
+                        let fill_w = (bar_w * (p.min(100) as f32 / 100.0)).max(5.0);
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: bar_l,
+                                    top: bar_y,
+                                    right: bar_l + fill_w,
+                                    bottom: bar_y + 4.5,
+                                },
+                                radiusX: 2.25,
+                                radiusY: 2.25,
                             },
-                            radiusX: 3.0,
-                            radiusY: 3.0,
-                        };
-                        rt.FillRoundedRectangle(&fill_rr, &br_fill);
+                            &br_fill,
+                        );
                     }
                 }
 
-                if d.dpi.is_some() {
+                // Segmented DPI track inside card
+                if let Some((tl, tt, tr, tb)) = row.dpi_track {
                     draw_text(
                         "DPI",
-                        &self.fmt_small,
+                        &self.fmt_tiny,
                         D2D_RECT_F {
-                            left: 14.0,
-                            top: row.y + 36.0,
-                            right: 52.0,
-                            bottom: row.y + 58.0,
+                            left: 24.0,
+                            top: tt,
+                            right: tl - 4.0,
+                            bottom: tb,
                         },
                         &br_muted,
                         DWRITE_TEXT_ALIGNMENT_LEADING,
                     );
+                    let tr_rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: tl,
+                            top: tt,
+                            right: tr,
+                            bottom: tb,
+                        },
+                        radiusX: 7.0,
+                        radiusY: 7.0,
+                    };
+                    rt.FillRoundedRectangle(&tr_rr, &br_track);
                 }
             }
 
-            // Audio section divider & label
-            rt.FillRectangle(
-                &D2D_RECT_F {
-                    left: 14.0,
-                    top: self.layout.audio_divider_y,
-                    right: POPUP_WIDTH_DIP - 14.0,
-                    bottom: self.layout.audio_divider_y + 1.0,
-                },
-                &br_div,
-            );
+            // Audio section header & grouped container card
             draw_text(
-                "Loa / Tai nghe",
+                "Âm thanh",
                 &self.fmt_small,
                 D2D_RECT_F {
-                    left: 14.0,
-                    top: self.layout.audio_divider_y + 6.0,
+                    left: 16.0,
+                    top: self.layout.audio_header_y,
                     right: 180.0,
-                    bottom: self.layout.audio_divider_y + 24.0,
+                    bottom: self.layout.audio_header_y + 18.0,
                 },
                 &br_muted,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
             );
+            if let Some((al, at, ar, ab)) = self.layout.audio_card_rect {
+                let a_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: al,
+                        top: at,
+                        right: ar,
+                        bottom: ab,
+                    },
+                    radiusX: 10.0,
+                    radiusY: 10.0,
+                };
+                rt.FillRoundedRectangle(&a_rr, &br_card);
+                rt.DrawRoundedRectangle(&a_rr, &br_border, 1.0, None);
+            }
 
-            // Interactive pills & rows
+            // Interactive controls
             for (idx, hit) in self.layout.hits.iter().enumerate() {
                 let (l, t, r, b) = hit.rect;
                 let hovered = self.hover_idx == Some(idx);
-                let fill = if hit.active {
-                    &br_accent
-                } else if hovered {
-                    &br_hover
-                } else {
-                    &br_card
-                };
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: l,
-                        top: t,
-                        right: r,
-                        bottom: b,
-                    },
-                    radiusX: 6.0,
-                    radiusY: 6.0,
-                };
-                rt.FillRoundedRectangle(&rr, fill);
 
-                let is_output_row = matches!(hit.action, PopupAction::SetAudioOutput(_));
-                let is_mic_row = matches!(hit.action, PopupAction::SetAudioInput(_));
-                let text_brush = if hit.active {
-                    rt.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None)
-                        .unwrap_or_else(|_| br_text.clone())
-                } else {
-                    br_text.clone()
-                };
-                let (label, align, pad_x) = if is_output_row {
-                    let bullet = if hit.active { "● " } else { "○ " };
-                    (
-                        format!("{bullet}{}", short_audio_name(&hit.label)),
-                        DWRITE_TEXT_ALIGNMENT_LEADING,
-                        8.0,
-                    )
-                } else if is_mic_row {
-                    (hit.label.clone(), DWRITE_TEXT_ALIGNMENT_LEADING, 8.0)
-                } else {
-                    (hit.label.clone(), DWRITE_TEXT_ALIGNMENT_CENTER, 4.0)
-                };
-                draw_text(
-                    &label,
-                    &self.fmt_small,
-                    D2D_RECT_F {
-                        left: l + pad_x,
-                        top: t,
-                        right: r - pad_x,
-                        bottom: b,
-                    },
-                    &text_brush,
-                    align,
-                );
+                match &hit.action {
+                    PopupAction::ToggleTrayPin(_) => {
+                        // Đã vẽ hiệu ứng hover trong vòng lặp device card
+                    }
+                    PopupAction::ToggleBtRadio => {
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { left: l, top: t, right: r, bottom: b },
+                            radiusX: 12.0,
+                            radiusY: 12.0,
+                        };
+                        let bg = if hit.active {
+                            &br_accent_soft
+                        } else if hovered {
+                            &br_hover
+                        } else {
+                            &br_card
+                        };
+                        rt.FillRoundedRectangle(&rr, bg);
+                        rt.DrawRoundedRectangle(
+                            &rr,
+                            if hit.active { &br_accent_border } else { &br_border },
+                            1.0,
+                            None,
+                        );
+                        // Status dot
+                        let dot_rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: l + 9.0,
+                                top: (t + b) / 2.0 - 3.0,
+                                right: l + 15.0,
+                                bottom: (t + b) / 2.0 + 3.0,
+                            },
+                            radiusX: 3.0,
+                            radiusY: 3.0,
+                        };
+                        rt.FillRoundedRectangle(&dot_rr, if hit.active { &br_accent } else { &br_muted });
+                        draw_text(
+                            &hit.label,
+                            &self.fmt_small,
+                            D2D_RECT_F { left: l + 19.0, top: t, right: r - 6.0, bottom: b },
+                            if hit.active { &br_accent } else { &br_text },
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                        );
+                    }
+                    PopupAction::Refresh => {
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { left: l, top: t, right: r, bottom: b },
+                            radiusX: 12.0,
+                            radiusY: 12.0,
+                        };
+                        rt.FillRoundedRectangle(&rr, if hovered { &br_hover } else { &br_card });
+                        rt.DrawRoundedRectangle(&rr, &br_border, 1.0, None);
+                        draw_refresh_icon(&rt, (l + r) / 2.0, (t + b) / 2.0, &br_text);
+                    }
+                    PopupAction::SetG703Dpi(_) => {
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { left: l, top: t, right: r, bottom: b },
+                            radiusX: 5.5,
+                            radiusY: 5.5,
+                        };
+                        if hit.active {
+                            rt.FillRoundedRectangle(&rr, &br_card);
+                            rt.DrawRoundedRectangle(&rr, &br_accent_border, 1.0, None);
+                        } else if hovered {
+                            rt.FillRoundedRectangle(&rr, &br_hover);
+                        }
+                        draw_text(
+                            &hit.label,
+                            &self.fmt_small,
+                            rr.rect,
+                            if hit.active { &br_accent } else { &br_muted },
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                        );
+                    }
+                    PopupAction::ToggleBtDevice { .. } => {
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { left: l, top: t, right: r, bottom: b },
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        };
+                        rt.FillRoundedRectangle(&rr, if hovered { &br_hover } else { &br_pill });
+                        draw_text(
+                            &hit.label,
+                            &self.fmt_tiny,
+                            rr.rect,
+                            &br_text,
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                        );
+                    }
+                    PopupAction::SetAudioOutput(_) => {
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { left: l, top: t, right: r, bottom: b },
+                            radiusX: 7.0,
+                            radiusY: 7.0,
+                        };
+                        if hit.active {
+                            rt.FillRoundedRectangle(&rr, &br_accent_soft);
+                        } else if hovered {
+                            rt.FillRoundedRectangle(&rr, &br_pill);
+                        }
+                        // Radio dot on left
+                        let cy = (t + b) / 2.0;
+                        let dot_rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: l + 10.0,
+                                top: cy - 3.5,
+                                right: l + 17.0,
+                                bottom: cy + 3.5,
+                            },
+                            radiusX: 3.5,
+                            radiusY: 3.5,
+                        };
+                        if hit.active {
+                            rt.FillRoundedRectangle(&dot_rr, &br_accent);
+                            draw_check_icon(&rt, r - 18.0, cy - 4.0, &br_accent);
+                        } else {
+                            rt.DrawRoundedRectangle(&dot_rr, &br_muted, 1.2, None);
+                        }
+                        let name = short_audio_name(&hit.label);
+                        draw_text(
+                            &name,
+                            if hit.active { &self.fmt_bold } else { &self.fmt_body },
+                            D2D_RECT_F {
+                                left: l + 25.0,
+                                top: t,
+                                right: r - 24.0,
+                                bottom: b,
+                            },
+                            if hit.active { &br_accent } else { &br_text },
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                        );
+                    }
+                    PopupAction::SetAudioInput(_) => {
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { left: l, top: t, right: r, bottom: b },
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        };
+                        rt.FillRoundedRectangle(&rr, if hovered { &br_hover } else { &br_card });
+                        rt.DrawRoundedRectangle(&rr, &br_border, 1.0, None);
+                        draw_mic_icon(&rt, l + 7.0, (t + b) / 2.0 - 7.0, &br_muted);
+                        draw_text(
+                            &hit.label,
+                            &self.fmt_small,
+                            D2D_RECT_F { left: l + 24.0, top: t, right: r - 8.0, bottom: b },
+                            &br_text,
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                        );
+                    }
+                    PopupAction::ToggleHfpGuard => {
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { left: l, top: t, right: r, bottom: b },
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        };
+                        let bg = if hit.active {
+                            &br_green_soft
+                        } else if hovered {
+                            &br_hover
+                        } else {
+                            &br_card
+                        };
+                        rt.FillRoundedRectangle(&rr, bg);
+                        rt.DrawRoundedRectangle(
+                            &rr,
+                            if hit.active { &br_green } else { &br_border },
+                            1.0,
+                            None,
+                        );
+                        let cy = (t + b) / 2.0;
+                        let dot_rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: l + 10.0,
+                                top: cy - 3.0,
+                                right: l + 16.0,
+                                bottom: cy + 3.0,
+                            },
+                            radiusX: 3.0,
+                            radiusY: 3.0,
+                        };
+                        rt.FillRoundedRectangle(&dot_rr, if hit.active { &br_green } else { &br_muted });
+                        draw_text(
+                            &hit.label,
+                            &self.fmt_small,
+                            D2D_RECT_F { left: l + 20.0, top: t, right: r - 6.0, bottom: b },
+                            if hit.active { &br_green } else { &br_muted },
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                        );
+                    }
+                }
             }
+
+            // Hairline outer popup frame
+            let outer = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: 0.5,
+                    top: 0.5,
+                    right: POPUP_WIDTH_DIP - 0.5,
+                    bottom: self.layout.height - 0.5,
+                },
+                radiusX: 8.0,
+                radiusY: 8.0,
+            };
+            rt.DrawRoundedRectangle(&outer, &br_outer, 1.0, None);
 
             if rt.EndDraw(None, None).is_err() {
                 self.target = None;
@@ -768,7 +1331,8 @@ impl PopupInner {
     }
 
     fn hit_test(&self, dip_x: f32, dip_y: f32) -> Option<usize> {
-        self.layout.hits.iter().position(|h| {
+        // Kiểm tra ngược để nút con (như "Ngắt") ưu tiên hơn vùng pin nếu trùng.
+        self.layout.hits.iter().rposition(|h| {
             let (l, t, r, b) = h.rect;
             dip_x >= l && dip_x <= r && dip_y >= t && dip_y <= b
         })
@@ -780,6 +1344,7 @@ impl PopupInner {
                 WorkerCmd::SetBtRadio(!self.controller.snapshot().bt_enabled)
             }
             PopupAction::Refresh => WorkerCmd::RefreshNow,
+            PopupAction::ToggleTrayPin(id) => WorkerCmd::ToggleTrayPin(id.clone()),
             PopupAction::SetG703Dpi(d) => WorkerCmd::SetG703Dpi(*d),
             PopupAction::ToggleBtDevice {
                 address,
@@ -827,8 +1392,8 @@ impl PopupWindow {
                 WS_POPUP,
                 0,
                 0,
-                344,
-                260,
+                348,
+                280,
                 None,
                 None,
                 Some(hinst.into()),
@@ -861,6 +1426,14 @@ impl PopupWindow {
     }
 
     pub fn toggle(&mut self, anchor: Option<RECT>) {
+        // Debounce 200ms khi WA_INACTIVE vừa ẩn popup lúc bấm lại vào icon tray.
+        let recently_hidden = self.inner.try_borrow().ok().is_some_and(|i| {
+            i.last_hide
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(200))
+        });
+        if recently_hidden {
+            return;
+        }
         // SAFETY: Kiểm tra trạng thái hiển thị của cửa sổ popup hợp lệ.
         if unsafe { IsWindowVisible(self.hwnd).as_bool() } {
             self.hide();
@@ -1018,6 +1591,10 @@ unsafe extern "system" fn popup_wnd_proc(
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                if let Ok(mut inner) = cell.try_borrow_mut() {
+                    inner.last_hide = Some(Instant::now());
+                    inner.hover_idx = None;
+                }
                 // SAFETY: Click ra ngoài tự ẩn popup (không giữ borrow nào).
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_HIDE);
@@ -1074,7 +1651,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let layout = compute_layout(&snap, 340.0);
+        let layout = compute_layout(&snap, POPUP_WIDTH_DIP);
         assert!(layout.height <= 420.0);
         let dpi_hits: Vec<u16> = layout
             .hits
@@ -1135,7 +1712,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let layout = compute_layout(&snap, 340.0);
+        let layout = compute_layout(&snap, POPUP_WIDTH_DIP);
         let names: Vec<&str> = layout
             .hits
             .iter()
@@ -1166,7 +1743,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let layout = compute_layout(&snap, 340.0);
+        let layout = compute_layout(&snap, POPUP_WIDTH_DIP);
         let bt_hits: Vec<u64> = layout
             .hits
             .iter()
@@ -1279,7 +1856,7 @@ mod tests {
             .iter()
             .find(|h| matches!(h.action, PopupAction::ToggleBtDevice { address: 0x11, .. }))
             .unwrap();
-        assert!((bt1_btn.rect.1 - bt1_row.y).abs() <= 4.0);
+        assert!((bt1_btn.rect.1 - bt1_row.y).abs() <= 10.0);
     }
 
     #[test]
@@ -1296,8 +1873,8 @@ mod tests {
             right: 1232,
             bottom: 1080,
         };
-        let (x, y) = compute_popup_origin(Some(anchor), wa, 344, 300);
-        assert_eq!(x, 1216 - 172);
+        let (x, y) = compute_popup_origin(Some(anchor), wa, 348, 300);
+        assert_eq!(x, 1216 - 174);
         assert_eq!(y, 1040 - 300 - 10);
     }
 
@@ -1320,5 +1897,42 @@ mod tests {
             short_audio_name("HP Z27n (NVIDIA High Definition Audio)"),
             "HP Z27n"
         );
+    }
+
+    #[test]
+    fn device_card_exposes_pin_tray_hit_region() {
+        let snap = AppSnapshot {
+            devices: vec![
+                BatteryDevice {
+                    id: "g703".into(),
+                    name: "G703 LIGHTSPEED".into(),
+                    kind: DeviceKind::Mouse,
+                    percent: Some(94),
+                    power: PowerState::Discharging,
+                    dpi: None,
+                    is_bluetooth: false,
+                },
+                BatteryDevice {
+                    id: "monsgeek-m1w".into(),
+                    name: "MonsGeek M1W".into(),
+                    kind: DeviceKind::Keyboard,
+                    percent: Some(32),
+                    power: PowerState::Sleep,
+                    dpi: None,
+                    is_bluetooth: false,
+                },
+            ],
+            ..Default::default()
+        };
+        let layout = compute_layout(&snap, POPUP_WIDTH_DIP);
+        let pin_ids: Vec<&str> = layout
+            .hits
+            .iter()
+            .filter_map(|h| match &h.action {
+                PopupAction::ToggleTrayPin(id) => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pin_ids, vec!["g703", "monsgeek-m1w"]);
     }
 }
