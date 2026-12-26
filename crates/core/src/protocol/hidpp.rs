@@ -105,9 +105,14 @@ pub fn build_rgb_0x8071_set_zone(
     build_long_request(dev_idx, feat_idx, 0x01, p)
 }
 
-/// Tạo gói `0x8071` func 0x07/0x08 giữ quyền điều khiển LED phần mềm (`sw_on = true`) hoặc nhả về onboard.
+/// Tạo gói `0x8071` func 0x05 giữ quyền điều khiển LED phần mềm (`[0x01, 0x03, 0x05]`) hoặc nhả về onboard (`[0x01, 0x00, 0x00]`).
 pub fn build_rgb_0x8071_sw_control(dev_idx: u8, feat_idx: u8, sw_on: bool) -> [u8; 7] {
-    build_short_request(dev_idx, feat_idx, 0x08, [0x01, if sw_on { 0x01 } else { 0x00 }, 0x00])
+    let params = if sw_on {
+        [0x01, 0x03, 0x05]
+    } else {
+        [0x01, 0x00, 0x00]
+    };
+    build_short_request(dev_idx, feat_idx, 0x05, params)
 }
 
 pub fn build_get_feature_index(dev_idx: u8, feature_id: u16) -> [u8; 7] {
@@ -351,11 +356,15 @@ mod tests {
         );
         assert_eq!(
             G703LedMode::Battery.resolve_for_battery(Some(15)),
-            G703LedMode::Fixed(239, 68, 68)
+            G703LedMode::Fixed(255, 0, 0)
         );
         assert_eq!(
             G703LedMode::Battery.resolve_for_battery(Some(80)),
-            G703LedMode::Fixed(34, 197, 94)
+            G703LedMode::Fixed(0, 255, 0)
+        );
+        assert_eq!(
+            build_rgb_0x8071_sw_control(0x01, 0x07, true),
+            [0x10, 0x01, 0x07, 0x5A, 0x01, 0x03, 0x05]
         );
     }
 

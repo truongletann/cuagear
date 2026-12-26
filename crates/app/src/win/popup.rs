@@ -294,14 +294,14 @@ pub fn compute_layout(snapshot: &AppSnapshot, width: f32) -> Layout {
             });
             x += 36.0;
 
-            // 6 chấm màu nhanh (Fixed RGB)
+            // 6 chấm màu nhanh (màu LED thuần để hiển thị chuẩn trên đèn RGB vật lý của G703)
             let swatches: [(u8, u8, u8); 6] = [
                 (255, 255, 255), // Trắng
-                (37, 99, 235),   // Xanh dương
-                (147, 51, 234),  // Tím
-                (239, 68, 68),   // Đỏ
-                (34, 197, 94),   // Xanh lá
-                (249, 115, 22),  // Cam
+                (0, 80, 255),    // Xanh dương
+                (160, 0, 255),   // Tím
+                (255, 0, 0),     // Đỏ
+                (0, 255, 0),     // Xanh lá
+                (255, 72, 0),    // Cam
             ];
             for (r, g, b) in swatches {
                 let mode = G703LedMode::Fixed(r, g, b);
@@ -1919,7 +1919,7 @@ mod tests {
         assert!(led_hits.contains(&G703LedMode::Off));
         assert!(led_hits.contains(&G703LedMode::Cycle));
         assert!(led_hits.contains(&G703LedMode::Battery));
-        assert!(led_hits.contains(&G703LedMode::Fixed(37, 99, 235)));
+        assert!(led_hits.contains(&G703LedMode::Fixed(0, 80, 255)));
     }
 
     #[test]

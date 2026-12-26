@@ -57,9 +57,9 @@ impl G703LedMode {
     pub fn resolve_for_battery(self, percent: Option<u8>) -> Self {
         match self {
             Self::Battery => match percent {
-                Some(p) if p <= 20 => Self::Fixed(239, 68, 68),   // đỏ #EF4444
-                Some(p) if p <= 50 => Self::Fixed(245, 158, 11),  // vàng cam #F59E0B
-                _ => Self::Fixed(34, 197, 94),                    // xanh lá #22C55E
+                Some(p) if p <= 20 => Self::Fixed(255, 0, 0),    // đỏ thuần LED
+                Some(p) if p <= 50 => Self::Fixed(255, 110, 0),  // vàng cam LED
+                _ => Self::Fixed(0, 255, 0),                     // xanh lá thuần LED
             },
             other => other,
         }

@@ -774,15 +774,23 @@ fn probe_g703_rgb(all: &[HidDeviceInfo]) -> String {
                     ) {
                         out.push_str(&format!("    func0 (info/count): {info:02X?}\n"));
                     }
-                    if fid == 0x8070 || fid == 0x8071 {
-                        for z in 0u8..3 {
-                            if let Some(zi) = hidpp_exchange(
+                    if fid == 0x8071
+                        && let Some(hl_h) = hl
+                    {
+                        for f in [0x04u8, 0x05, 0x07, 0x08] {
+                            let r = hidpp_exchange(
                                 h_short.0,
-                                hl,
-                                hidpp::build_short_request(dev_idx, fidx, 0x01, [z, 0, 0]),
-                                200,
-                            ) {
-                                out.push_str(&format!("    func1 zone {z}: {zi:02X?}\n"));
+                                Some(hl_h),
+                                hidpp::build_short_request(dev_idx, fidx, f, [0, 0, 0]),
+                                120,
+                            );
+                            if let Some(ref bytes) = r
+                                && bytes.get(2) != Some(&0xFF)
+                            {
+                                out.push_str(&format!(
+                                    "    func{f:X}(0): {:02X?}\n",
+                                    &bytes[..bytes.len().min(12)]
+                                ));
                             }
                         }
                     }
