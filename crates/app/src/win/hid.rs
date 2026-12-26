@@ -530,7 +530,33 @@ pub fn set_g703_dpi(dpi: u16) -> Result<(), String> {
     Err("không đổi được DPI G703 (chuột đang ngủ hoặc chưa kết nối)".into())
 }
 
-pub fn query_monsgeek_raw(all: &[HidDeviceInfo]) -> Option<Result<[u8; 65], String>> {
+fn send_monsgeek_feature(
+    h: HANDLE,
+    req: [u8; monsgeek::FEATURE_REPORT_LEN],
+    wait_ms: u64,
+) -> Result<[u8; monsgeek::FEATURE_REPORT_LEN], String> {
+    // SAFETY: req có đúng 65 byte khớp FeatureReportByteLength.
+    let ok_set = unsafe { HidD_SetFeature(h, req.as_ptr().cast(), req.len() as u32) };
+    if !ok_set {
+        return Err("HidD_SetFeature thất bại".into());
+    }
+    std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+    let mut resp = [0u8; monsgeek::FEATURE_REPORT_LEN];
+    resp[0] = 0x00;
+    // SAFETY: resp có đúng 65 byte khớp FeatureReportByteLength.
+    let ok_get = unsafe { HidD_GetFeature(h, resp.as_mut_ptr().cast(), resp.len() as u32) };
+    if !ok_get {
+        return Err("HidD_GetFeature thất bại".into());
+    }
+    Ok(resp)
+}
+
+pub struct MonsgeekRaw {
+    pub battery: [u8; 65],
+    pub ping: [u8; 65],
+}
+
+pub fn query_monsgeek_raw(all: &[HidDeviceInfo]) -> Option<Result<MonsgeekRaw, String>> {
     let dev = all.iter().find(|d| {
         d.vid == monsgeek::VID_ROYUAN
             && d.pid == monsgeek::PID_M1W_DONGLE
@@ -543,32 +569,39 @@ pub fn query_monsgeek_raw(all: &[HidDeviceInfo]) -> Option<Result<[u8; 65], Stri
         Ok(h) => h,
         Err(e) => return Some(Err(e)),
     };
-    let req = monsgeek::build_battery_feature_request();
-    // SAFETY: req có đúng 65 byte khớp FeatureReportByteLength.
-    let ok_set = unsafe { HidD_SetFeature(h.0, req.as_ptr().cast(), req.len() as u32) };
-    if !ok_set {
-        return Some(Err("HidD_SetFeature thất bại".into()));
-    }
-    std::thread::sleep(std::time::Duration::from_millis(25));
-    let mut resp = [0u8; monsgeek::FEATURE_REPORT_LEN];
-    resp[0] = 0x00;
-    // SAFETY: resp có đúng 65 byte khớp FeatureReportByteLength.
-    let ok_get = unsafe { HidD_GetFeature(h.0, resp.as_mut_ptr().cast(), resp.len() as u32) };
-    if !ok_get {
-        return Some(Err("HidD_GetFeature thất bại".into()));
-    }
-    Some(Ok(resp))
+    let battery = match send_monsgeek_feature(h.0, monsgeek::build_battery_feature_request(), 25) {
+        Ok(r) => r,
+        Err(e) => return Some(Err(e)),
+    };
+    // Gửi 0x8F (GET_USB_VERSION) qua RF tới bàn phím để phân biệt đang bật với đã tắt/ngủ
+    // (dongle 3151:4011 giữ cache % pin trong 0xF7 ngay cả khi đã gạt công tắc tắt bàn phím).
+    let ping = match send_monsgeek_feature(h.0, monsgeek::build_ping_feature_request(), 60) {
+        Ok(r) => r,
+        Err(e) => return Some(Err(e)),
+    };
+    Some(Ok(MonsgeekRaw { battery, ping }))
 }
 
 pub fn poll_monsgeek_m1w(cached_pct: Option<u8>, debug: bool) -> Option<BatteryDevice> {
     let all = enumerate_hid();
     let raw = query_monsgeek_raw(&all)?;
     match raw {
-        Ok(buf) => {
+        Ok(r) => {
+            let alive = monsgeek::is_ping_alive(&r.ping);
             if debug {
-                eprintln!("[monsgeek] raw[0..16]: {:02X?}", &buf[..16]);
+                eprintln!(
+                    "[monsgeek] 0xF7[0..12]={:02X?} 0x8F[0..8]={:02X?} alive={alive}",
+                    &r.battery[..12],
+                    &r.ping[..8]
+                );
             }
-            let parsed = monsgeek::parse_battery_feature_response(&buf);
+            let parsed = monsgeek::parse_battery_feature_response(&r.battery).map(|mut b| {
+                if !alive {
+                    b.online = false;
+                    b.charging = false;
+                }
+                b
+            });
             Some(monsgeek::to_battery_device(parsed, cached_pct))
         }
         Err(e) => {
@@ -601,11 +634,23 @@ pub fn probe_raw_hid() -> String {
 
     out.push_str("\n=== MonsGeek M1W Live Query (3151:4011) ===\n");
     match query_monsgeek_raw(&all) {
-        Some(Ok(buf)) => {
-            out.push_str(&format!("  raw[0..20]: {:02X?}\n", &buf[..20]));
+        Some(Ok(r)) => {
+            let alive = monsgeek::is_ping_alive(&r.ping);
+            out.push_str(&format!("  0xF7[0..16]: {:02X?}\n", &r.battery[..16]));
             out.push_str(&format!(
-                "  parsed: {:?}\n",
-                monsgeek::parse_battery_feature_response(&buf)
+                "  0x8F[0..16]: {:02X?} (alive={alive})\n",
+                &r.ping[..16]
+            ));
+            let parsed = monsgeek::parse_battery_feature_response(&r.battery).map(|mut b| {
+                if !alive {
+                    b.online = false;
+                    b.charging = false;
+                }
+                b
+            });
+            out.push_str(&format!(
+                "  device: {:?}\n",
+                monsgeek::to_battery_device(parsed, None)
             ));
         }
         Some(Err(e)) => out.push_str(&format!("  error: {e}\n")),

@@ -310,7 +310,25 @@ fn short_audio_name(name: &str) -> String {
     if let (Some(l), Some(r)) = (name.find('('), name.rfind(')'))
         && r > l + 1
     {
-        return name[l + 1..r].trim_start_matches("2- ").to_string();
+        let prefix = name[..l].trim();
+        let inner = name[l + 1..r].trim();
+        let generic_prefix = matches!(
+            prefix.to_lowercase().as_str(),
+            "speakers"
+                | "headphones"
+                | "headset"
+                | "headset earphone"
+                | "microphone"
+                | "digital output"
+                | "line out"
+                | "line in"
+        );
+        if generic_prefix {
+            return inner.trim_start_matches("2- ").to_string();
+        }
+        if !prefix.is_empty() {
+            return prefix.to_string();
+        }
     }
     name.to_string()
 }
@@ -1281,5 +1299,26 @@ mod tests {
         let (x, y) = compute_popup_origin(Some(anchor), wa, 344, 300);
         assert_eq!(x, 1216 - 172);
         assert_eq!(y, 1040 - 300 - 10);
+    }
+
+    #[test]
+    fn short_audio_name_preserves_monitor_names_and_extracts_dac_name() {
+        assert_eq!(short_audio_name("Speakers (2- SMSL USB DAC)"), "SMSL USB DAC");
+        assert_eq!(
+            short_audio_name("Microphone (LCS USB Audio)"),
+            "LCS USB Audio"
+        );
+        assert_eq!(
+            short_audio_name("Digital Output (Realtek USB2.0 Audio)"),
+            "Realtek USB2.0 Audio"
+        );
+        assert_eq!(
+            short_audio_name("LG ULTRAFINE (NVIDIA High Definition Audio)"),
+            "LG ULTRAFINE"
+        );
+        assert_eq!(
+            short_audio_name("HP Z27n (NVIDIA High Definition Audio)"),
+            "HP Z27n"
+        );
     }
 }
