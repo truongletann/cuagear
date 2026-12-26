@@ -766,6 +766,7 @@ struct PopupInner {
     last_hide: Option<Instant>,
     dragging_hue: bool,
     drag_hue_deg: Option<f32>,
+    last_sent_rgb: Option<(u8, u8, u8)>,
     last_hue_send: Option<Instant>,
 }
 
@@ -826,6 +827,7 @@ impl PopupInner {
             last_hide: None,
             dragging_hue: false,
             drag_hue_deg: None,
+            last_sent_rgb: None,
             last_hue_send: None,
         })
     }
@@ -1942,6 +1944,7 @@ unsafe extern "system" fn popup_wnd_proc(
                     let (r, g, b) = hsv_to_rgb(hue);
                     inner.dragging_hue = true;
                     inner.drag_hue_deg = Some(hue);
+                    inner.last_sent_rgb = Some((r, g, b));
                     inner.last_hue_send = Some(Instant::now());
                     inner
                         .controller
@@ -1982,10 +1985,13 @@ unsafe extern "system" fn popup_wnd_proc(
                             .is_none_or(|t| t.elapsed() >= Duration::from_millis(80));
                         if should_send {
                             let (r, g, b) = hsv_to_rgb(hue);
-                            inner.last_hue_send = Some(Instant::now());
-                            inner
-                                .controller
-                                .send(WorkerCmd::SetG703Led(G703LedMode::Fixed(r, g, b)));
+                            if inner.last_sent_rgb != Some((r, g, b)) {
+                                inner.last_sent_rgb = Some((r, g, b));
+                                inner.last_hue_send = Some(Instant::now());
+                                inner
+                                    .controller
+                                    .send(WorkerCmd::SetG703Led(G703LedMode::Fixed(r, g, b)));
+                            }
                         }
                         return true;
                     }
@@ -2028,9 +2034,12 @@ unsafe extern "system" fn popup_wnd_proc(
                     let hue = hue_from_dip_x(dip_x, hit.rect);
                     let (r, g, b) = hsv_to_rgb(hue);
                     inner.drag_hue_deg = None;
-                    inner
-                        .controller
-                        .send(WorkerCmd::SetG703Led(G703LedMode::Fixed(r, g, b)));
+                    if inner.last_sent_rgb != Some((r, g, b)) {
+                        inner.last_sent_rgb = Some((r, g, b));
+                        inner
+                            .controller
+                            .send(WorkerCmd::SetG703Led(G703LedMode::Fixed(r, g, b)));
+                    }
                 }
                 true
             });

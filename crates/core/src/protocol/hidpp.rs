@@ -70,11 +70,11 @@ pub fn build_rgb_0x8071_set_zone(
             p[2] = r;
             p[3] = g;
             p[4] = b;
-            p[5] = 0x02;
             p[12] = 0x01;
         }
         G703LedMode::Breathing(r, g, b) => {
-            p[1] = 0x03;
+            // func0(z=0, e=3) trên G703 HERO xác nhận Breathing = 0x0A
+            p[1] = 0x0A;
             p[2] = r;
             p[3] = g;
             p[4] = b;
@@ -85,20 +85,20 @@ pub fn build_rgb_0x8071_set_zone(
             p[12] = 0x01;
         }
         G703LedMode::Cycle => {
-            p[1] = 0x02;
-            // Chu kỳ ~5000ms (0x1388), độ sáng 100% (0x64)
-            p[7] = 0x13;
-            p[8] = 0x88;
-            p[9] = 0x64;
+            // func0(z=0, e=2) trên G703 HERO xác nhận Cycle = 0x03 (min period 0x03E0)
+            p[1] = 0x03;
+            // Chu kỳ 5000ms (0x1388) tại p[5..7], độ sáng 100% (0x64) tại p[7]
+            p[5] = 0x13;
+            p[6] = 0x88;
+            p[7] = 0x64;
             p[12] = 0x01;
         }
         G703LedMode::Battery => {
             // Caller nên resolve_for_battery trước; fallback xanh lá
             p[1] = 0x01;
-            p[2] = 34;
-            p[3] = 197;
-            p[4] = 94;
-            p[5] = 0x02;
+            p[2] = 0;
+            p[3] = 255;
+            p[4] = 0;
             p[12] = 0x01;
         }
     }
@@ -344,8 +344,8 @@ mod tests {
         assert_eq!(fixed[16], 0x01);
 
         let cycle = build_rgb_0x8071_set_zone(0x01, 0x07, 1, G703LedMode::Cycle);
-        assert_eq!(cycle[5], 0x02);
-        assert_eq!(cycle[13], 0x64);
+        assert_eq!(cycle[5], 0x03);
+        assert_eq!(cycle[9..12], [0x13, 0x88, 0x64]);
 
         assert_eq!(G703LedMode::parse("off"), Some(G703LedMode::Off));
         assert_eq!(G703LedMode::parse("cycle"), Some(G703LedMode::Cycle));
