@@ -313,6 +313,28 @@ impl TrayIcon {
         self.hicon = new_icon;
     }
 
+    pub fn recreate(&mut self, summary: &TraySummary) {
+        let Ok(new_icon) = render_badge_icon(summary) else {
+            return;
+        };
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: TRAY_ID,
+            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+            uCallbackMessage: WM_TRAY_ICON,
+            hIcon: new_icon,
+            ..Default::default()
+        };
+        copy_wide_fixed(&mut nid.szTip, &summary.tooltip);
+        // SAFETY: Đăng ký lại tray icon sau khi Explorer/Taskbar khởi động lại.
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+            let _ = DestroyIcon(self.hicon);
+        }
+        self.hicon = new_icon;
+    }
+
     pub fn show_alert(&self, event: &AlertEvent) {
         let (title, body, flags) = match event {
             AlertEvent::LowBattery {

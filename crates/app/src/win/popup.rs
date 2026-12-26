@@ -33,8 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
     GetCursorPos, GetWindowLongPtrW, IDC_ARROW, IsWindowVisible, LoadCursorW, RegisterClassW,
     SW_HIDE, SW_SHOW, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_PAINT, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::PCWSTR;
 use windows_numerics::Vector2;
@@ -1700,6 +1700,17 @@ unsafe extern "system" fn popup_wnd_proc(
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            if let Ok(mut inner) = cell.try_borrow_mut() {
+                inner.last_hide = Some(Instant::now());
+                inner.hover_idx = None;
+            }
+            // SAFETY: Chặn Alt+F4 hủy cửa sổ popup vĩnh viễn — chỉ ẩn đi để mở lại bình thường.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
             }
             LRESULT(0)
         }

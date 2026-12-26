@@ -1,6 +1,6 @@
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use cuagear_core::config::default_config_template;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, LPARAM, WPARAM};
@@ -68,10 +68,14 @@ fn run_hidden(program: &str, args: &[&str]) -> Result<(), String> {
 
 fn stop_other_instances() {
     let pid = std::process::id();
-    let _ = run_hidden(
+    if run_hidden(
         "taskkill",
         &["/F", "/IM", "cuagear.exe", "/FI", &format!("PID ne {pid}")],
-    );
+    )
+    .is_ok()
+    {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
 }
 
 fn update_user_path(dir: &str, add: bool) -> Result<(), String> {
@@ -218,9 +222,14 @@ pub fn run_install() -> Result<(), String> {
     update_user_path(&dir.to_string_lossy(), true)?;
     register_task(&dst.to_string_lossy())?;
 
-    let _ = Command::new(&dst)
-        .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
-        .spawn();
+    if run_hidden("schtasks", &["/Run", "/TN", TASK_NAME]).is_err() {
+        let _ = Command::new(&dst)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
+            .spawn();
+    }
     println!("Đã cài cuagear vào {}", dst.display());
     Ok(())
 }

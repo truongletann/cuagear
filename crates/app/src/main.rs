@@ -30,12 +30,39 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DBT_DEVTYP_DEVICEINTERFACE, DEV_BROADCAST_DEVICEINTERFACE_W, DEVICE_NOTIFY_WINDOW_HANDLE,
     DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA, GetMessageW,
     GetWindowLongPtrW, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterDeviceNotificationW, SetWindowLongPtrW, TranslateMessage, UnregisterDeviceNotification,
-    WM_COMMAND, WM_DEVICECHANGE, WM_INPUT, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+    RegisterDeviceNotificationW, RegisterWindowMessageW, SetWindowLongPtrW, TranslateMessage,
+    UnregisterDeviceNotification, WM_CLOSE, WM_COMMAND, WM_DEVICECHANGE, WM_ENDSESSION, WM_INPUT,
+    WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
 };
 use windows::core::PCWSTR;
 
 const MAIN_CLASS: &str = "CuagearMainHostWnd";
+
+fn log_event(msg: &str) {
+    let Some(dir) = state::config_dir() else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("cuagear.log");
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.len() > 32 * 1024
+    {
+        let _ = std::fs::write(&path, "");
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "[{secs}] pid={pid} {msg}");
+    }
+}
 
 fn attach_parent_console_if_cli() {
     // SAFETY: Khi release build dùng windows_subsystem = "windows", gắn lại console cha cho lệnh CLI.
@@ -98,7 +125,11 @@ fn main() {
             if debug {
                 attach_parent_console_if_cli();
             }
+            std::panic::set_hook(Box::new(|info| {
+                log_event(&format!("PANIC: {info}"));
+            }));
             if let Err(e) = run_tray_app(debug) {
+                log_event(&format!("run_tray_app error: {e}"));
                 if debug {
                     eprintln!("cuagear lỗi: {e}");
                 }
@@ -114,6 +145,7 @@ struct HostState {
     popup: PopupWindow,
     osd: CapsOsd,
     update_result: Arc<Mutex<Option<Result<UpdateOutcome, String>>>>,
+    taskbar_created_msg: u32,
     debug: bool,
 }
 
@@ -166,6 +198,10 @@ fn run_tray_app(debug: bool) -> Result<(), String> {
     let tray = TrayIcon::create(hwnd, &initial.tray)?;
     let popup = PopupWindow::create(Arc::clone(&controller))?;
     let osd = CapsOsd::create()?;
+    let tb_name = wide("TaskbarCreated");
+    // SAFETY: Đăng ký thông điệp chuẩn của Explorer để tự khôi phục tray icon nếu taskbar khởi động lại.
+    let taskbar_created_msg = unsafe { RegisterWindowMessageW(PCWSTR(tb_name.as_ptr())) };
+    log_event(&format!("started v{} (debug={debug})", env!("CARGO_PKG_VERSION")));
 
     let host = Box::new(RefCell::new(HostState {
         controller: Arc::clone(&controller),
@@ -173,6 +209,7 @@ fn run_tray_app(debug: bool) -> Result<(), String> {
         popup,
         osd,
         update_result: Arc::new(Mutex::new(None)),
+        taskbar_created_msg,
         debug,
     }));
 
@@ -198,7 +235,15 @@ fn run_tray_app(debug: bool) -> Result<(), String> {
     let mut msg = MSG::default();
     // SAFETY: Vòng lặp GetMessageW chuẩn của luồng UI.
     unsafe {
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        loop {
+            let ret = GetMessageW(&mut msg, None, 0, 0).0;
+            if ret <= 0 {
+                log_event(&format!(
+                    "message loop exit: ret={ret} msg=0x{:04X} wparam={} lparam={}",
+                    msg.message, msg.wParam.0, msg.lParam.0
+                ));
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -302,6 +347,7 @@ unsafe extern "system" fn host_wnd_proc(
                     }
                 }
                 if should_quit {
+                    log_event("PostQuitMessage(0) after update");
                     // SAFETY: Thoát tiến trình cũ để nhả Mutex cho bản cập nhật mới khởi chạy.
                     unsafe { PostQuitMessage(0) };
                 }
@@ -393,6 +439,7 @@ unsafe extern "system" fn host_wnd_proc(
                     }
                 }
                 IDM_EXIT => {
+                    log_event("PostQuitMessage(0) via IDM_EXIT");
                     // SAFETY: Kết thúc vòng lặp thông điệp sạch sẽ.
                     unsafe { PostQuitMessage(0) };
                 }
@@ -400,6 +447,29 @@ unsafe extern "system" fn host_wnd_proc(
             }
             LRESULT(0)
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        WM_CLOSE => {
+            log_event("ignored WM_CLOSE on hidden host window");
+            LRESULT(0)
+        }
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                log_event("PostQuitMessage(0) via WM_ENDSESSION");
+                // SAFETY: Windows đang đăng xuất / tắt máy -> thoát sạch sẽ.
+                unsafe { PostQuitMessage(0) };
+            }
+            LRESULT(0)
+        }
+        other => {
+            if let Ok(mut host) = cell.try_borrow_mut()
+                && host.taskbar_created_msg != 0
+                && other == host.taskbar_created_msg
+            {
+                log_event("TaskbarCreated received -> recreating tray icon");
+                let snap = host.controller.snapshot();
+                host.tray.recreate(&snap.tray);
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
     }
 }
