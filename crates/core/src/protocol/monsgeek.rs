@@ -108,6 +108,7 @@ pub fn to_battery_device(
         percent,
         power,
         dpi: None,
+        airpods: None,
         is_bluetooth: false,
     }
 }

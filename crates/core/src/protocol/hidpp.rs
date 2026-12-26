@@ -270,6 +270,7 @@ mod tests {
                 current: 1600,
                 presets: vec![800, 1600, 3200],
             }),
+            airpods: None,
             is_bluetooth: false,
         };
         let receiver = BatteryDevice {
@@ -279,6 +280,7 @@ mod tests {
             percent: Some(80),
             power: PowerState::Sleep,
             dpi: None,
+            airpods: None,
             is_bluetooth: false,
         };
 

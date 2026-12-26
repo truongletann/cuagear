@@ -1,7 +1,15 @@
 use std::ptr::null_mut;
+use std::sync::Arc;
 
 use cuagear_core::model::BluetoothDevice;
+use cuagear_core::protocol::apple_ble::{self, APPLE_COMPANY_ID, AirPodsReading};
+use windows::Devices::Bluetooth::Advertisement::{
+    BluetoothLEAdvertisementReceivedEventArgs, BluetoothLEAdvertisementWatcher,
+    BluetoothLEManufacturerData, BluetoothLEScanningMode,
+};
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
+use windows::Foundation::TypedEventHandler;
+use windows::Storage::Streams::DataReader;
 use windows::Win32::Devices::Bluetooth::{
     BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS, BLUETOOTH_SERVICE_DISABLE,
     BLUETOOTH_SERVICE_ENABLE, BluetoothFindDeviceClose, BluetoothFindFirstDevice,
@@ -235,4 +243,116 @@ fn read_pnp_bt_batteries() -> Vec<(String, u8)> {
 
     let _ = null_mut::<u8>();
     result
+}
+
+pub struct AirPodsWatcherHandle {
+    watcher: BluetoothLEAdvertisementWatcher,
+}
+
+impl Drop for AirPodsWatcherHandle {
+    fn drop(&mut self) {
+        let _ = self.watcher.Stop();
+    }
+}
+
+/// Lắng nghe thụ động gói BLE Apple Continuity (`0x004C`) để đọc pin L / R / Case + sạc AirPods.
+pub fn start_airpods_ble_watcher(
+    on_reading: Arc<dyn Fn(AirPodsReading) + Send + Sync>,
+    min_rssi: i16,
+    debug: bool,
+) -> Result<AirPodsWatcherHandle, String> {
+    let watcher = BluetoothLEAdvertisementWatcher::new()
+        .map_err(|e| format!("BluetoothLEAdvertisementWatcher::new lỗi: {e}"))?;
+    let _ = watcher.SetScanningMode(BluetoothLEScanningMode::Passive);
+
+    if let Ok(filter) = watcher.AdvertisementFilter()
+        && let Ok(adv) = filter.Advertisement()
+        && let Ok(list) = adv.ManufacturerData()
+        && let Ok(apple) = BluetoothLEManufacturerData::new()
+    {
+        let _ = apple.SetCompanyId(APPLE_COMPANY_ID);
+        let _ = list.Append(&apple);
+    }
+
+    let handler = TypedEventHandler::<
+        BluetoothLEAdvertisementWatcher,
+        BluetoothLEAdvertisementReceivedEventArgs,
+    >::new(move |_sender, args| {
+        let Some(args) = args.as_ref() else {
+            return Ok(());
+        };
+        let rssi = args.RawSignalStrengthInDBm().unwrap_or(-127);
+        let Ok(adv) = args.Advertisement() else {
+            return Ok(());
+        };
+        let Ok(mdata_list) = adv.ManufacturerData() else {
+            return Ok(());
+        };
+        for mdata in mdata_list {
+            if mdata.CompanyId().ok() != Some(APPLE_COMPANY_ID) {
+                continue;
+            }
+            let Ok(buf) = mdata.Data() else { continue };
+            let Ok(len) = buf.Length() else { continue };
+            if !(16..=64).contains(&len) {
+                continue;
+            }
+            let Ok(reader) = DataReader::FromBuffer(&buf) else {
+                continue;
+            };
+            let mut bytes = vec![0u8; len as usize];
+            if reader.ReadBytes(&mut bytes).is_err() {
+                continue;
+            }
+            if let Some(reading) = apple_ble::parse_continuity_payload(&bytes, rssi, min_rssi) {
+                if debug {
+                    eprintln!(
+                        "[ble-airpods] {} rssi={} L={:?}(chg={}) R={:?}(chg={}) Case={:?}(chg={})",
+                        reading.model_name,
+                        reading.rssi,
+                        reading.battery.left,
+                        reading.battery.charging_left,
+                        reading.battery.right,
+                        reading.battery.charging_right,
+                        reading.battery.case,
+                        reading.battery.charging_case
+                    );
+                }
+                (on_reading)(reading);
+            }
+        }
+        Ok(())
+    });
+
+    watcher
+        .Received(&handler)
+        .map_err(|e| format!("BLE Watcher.Received lỗi: {e}"))?;
+    watcher
+        .Start()
+        .map_err(|e| format!("BLE Watcher.Start lỗi: {e}"))?;
+    Ok(AirPodsWatcherHandle { watcher })
+}
+
+/// Quét nhanh BLE AirPods trong `secs` giây để `cuagear probe` in kết quả sống.
+pub fn probe_airpods_ble(secs: u64) -> Option<AirPodsReading> {
+    let found = Arc::new(std::sync::Mutex::new(None::<AirPodsReading>));
+    let found_cb = Arc::clone(&found);
+    let _handle = start_airpods_ble_watcher(
+        Arc::new(move |r| {
+            if let Ok(mut g) = found_cb.lock() {
+                *g = Some(r);
+            }
+        }),
+        -85,
+        false,
+    )
+    .ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while std::time::Instant::now() < deadline {
+        if found.lock().ok().and_then(|g| g.clone()).is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    }
+    found.lock().ok().and_then(|g| g.clone())
 }

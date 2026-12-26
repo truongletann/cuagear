@@ -9,6 +9,7 @@ pub struct Config {
     pub g703_dpi_presets: Vec<u16>,
     pub osd_capslock: bool,
     pub tray_device: Option<String>,
+    pub airpods_min_rssi: i16,
 }
 
 impl Default for Config {
@@ -23,6 +24,7 @@ impl Default for Config {
             g703_dpi_presets: vec![800, 1600, 3200],
             osd_capslock: true,
             tray_device: None,
+            airpods_min_rssi: -70,
         }
     }
 }
@@ -65,6 +67,9 @@ osd_capslock = true
 
 # Ghim 1 thiết bị cố định lên icon khay ("g703", "monsgeek-m1w", hoặc "" = tự động thấp nhất)
 tray_device = ""
+
+# Ngưỡng RSSI tối thiểu để nhận pin BLE AirPods ở gần bàn (-95..-30 dBm)
+airpods_min_rssi = -70
 "#
 }
 
@@ -125,6 +130,11 @@ pub fn parse_config(input: &str) -> Config {
                 if let Some(s) = parse_string(val) {
                     let trimmed = s.trim();
                     cfg.tray_device = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                }
+            }
+            "airpods_min_rssi" => {
+                if let Ok(n) = val.parse::<i16>() {
+                    cfg.airpods_min_rssi = n.clamp(-95, -30);
                 }
             }
             _ => {}

@@ -75,8 +75,9 @@ pub struct DeviceRowLayout {
     pub y: f32,
     pub card_bottom: f32,
     pub dpi_track: Option<(f32, f32, f32, f32)>,
+    pub airpods_row_y: Option<f32>,
     pub device: BatteryDevice,
-    pub has_disconnect_btn: bool,
+    pub has_bt_btn: bool,
     pub is_pinned: bool,
 }
 
@@ -134,9 +135,14 @@ pub fn compute_layout(snapshot: &AppSnapshot, width: f32) -> Layout {
     let mut y = 48.0f32;
     let pinned_id = snapshot.config.tray_device.as_deref();
 
-    // Build combined device list (deduplicating connected BT devices already in snapshot.devices)
+    // Build combined device list (matching connected AND paired AirPods BT devices)
+    struct BtBtnInfo {
+        address: u64,
+        name: String,
+        connected: bool,
+    }
     let mut attached_bt_ids = Vec::new();
-    let mut render_devices: Vec<(BatteryDevice, Option<(u64, String)>)> = Vec::new();
+    let mut render_devices: Vec<(BatteryDevice, Option<BtBtnInfo>)> = Vec::new();
     for dev in &snapshot.devices {
         if dev.power == PowerState::Disconnected {
             continue;
@@ -145,10 +151,14 @@ pub fn compute_layout(snapshot: &AppSnapshot, width: f32) -> Layout {
             snapshot
                 .bt_devices
                 .iter()
-                .find(|b| b.connected && b.id == dev.id)
+                .find(|b| b.id == dev.id)
                 .map(|b| {
                     attached_bt_ids.push(b.id.clone());
-                    (b.address, b.name.clone())
+                    BtBtnInfo {
+                        address: b.address,
+                        name: b.name.clone(),
+                        connected: b.connected,
+                    }
                 })
         } else {
             None
@@ -168,9 +178,14 @@ pub fn compute_layout(snapshot: &AppSnapshot, width: f32) -> Layout {
                 percent: bt.battery_pct,
                 power: PowerState::Discharging,
                 dpi: None,
+                airpods: None,
                 is_bluetooth: true,
             },
-            Some((bt.address, bt.name.clone())),
+            Some(BtBtnInfo {
+                address: bt.address,
+                name: bt.name.clone(),
+                connected: true,
+            }),
         ));
     }
 
@@ -181,15 +196,22 @@ pub fn compute_layout(snapshot: &AppSnapshot, width: f32) -> Layout {
 
     for (dev, bt_info) in render_devices {
         let has_dpi = dev.dpi.is_some();
-        let card_h = if has_dpi { base_card_h + 32.0 } else { base_card_h };
+        let has_airpods = dev.airpods.is_some();
+        let card_h = if has_dpi {
+            base_card_h + 32.0
+        } else if has_airpods {
+            base_card_h + 26.0
+        } else {
+            base_card_h
+        };
         let card_top = y;
         let card_bottom = card_top + card_h;
         let is_pinned = pinned_id == Some(dev.id.as_str());
-        let has_disconnect_btn = bt_info.is_some();
+        let has_bt_btn = bt_info.is_some();
 
         // Clickable device header to pin/unpin battery on tray icon
-        let pin_right = if has_disconnect_btn {
-            width - pad - 60.0
+        let pin_right = if has_bt_btn {
+            width - pad - 70.0
         } else {
             width - pad - 6.0
         };
@@ -200,18 +222,31 @@ pub fn compute_layout(snapshot: &AppSnapshot, width: f32) -> Layout {
             active: is_pinned,
         });
 
-        if let Some((addr, name)) = bt_info {
+        if let Some(bt) = bt_info {
+            let is_connected = bt.connected;
+            let btn_w = if is_connected { 46.0 } else { 60.0 };
             hits.push(HitRegion {
-                rect: (width - pad - 54.0, card_top + 7.0, width - pad - 8.0, card_top + 27.0),
+                rect: (
+                    width - pad - btn_w - 8.0,
+                    card_top + 7.0,
+                    width - pad - 8.0,
+                    card_top + 27.0,
+                ),
                 action: PopupAction::ToggleBtDevice {
-                    address: addr,
-                    name,
-                    connect: false,
+                    address: bt.address,
+                    name: bt.name,
+                    connect: !is_connected,
                 },
-                label: "Ngắt".into(),
-                active: false,
+                label: if is_connected {
+                    "Ngắt".into()
+                } else {
+                    "Kết nối".into()
+                },
+                active: !is_connected,
             });
         }
+
+        let airpods_row_y = has_airpods.then_some(card_top + base_card_h - 4.0);
 
         let dpi_track = if let Some(ref dpi) = dev.dpi {
             let track_top = card_top + base_card_h - 4.0;
@@ -239,8 +274,9 @@ pub fn compute_layout(snapshot: &AppSnapshot, width: f32) -> Layout {
             y: card_top,
             card_bottom,
             dpi_track,
+            airpods_row_y,
             device: dev,
-            has_disconnect_btn,
+            has_bt_btn,
             is_pinned,
         });
         y = card_bottom + card_gap;
@@ -932,8 +968,8 @@ impl PopupInner {
 
                 // Device name
                 let name_brush = if sleeping { &br_muted } else { &br_text };
-                let right_edge = if row.has_disconnect_btn {
-                    POPUP_WIDTH_DIP - 74.0
+                let right_edge = if row.has_bt_btn {
+                    POPUP_WIDTH_DIP - 84.0
                 } else {
                     POPUP_WIDTH_DIP - 24.0
                 };
@@ -1054,6 +1090,52 @@ impl PopupInner {
                                 radiusY: 2.25,
                             },
                             &br_fill,
+                        );
+                    }
+                }
+
+                // AirPods L / R / Hộp detail pills inside card
+                if let (Some(ap_y), Some(ap)) = (row.airpods_row_y, &d.airpods) {
+                    let pills = [
+                        ("L", ap.left, ap.charging_left),
+                        ("R", ap.right, ap.charging_right),
+                        ("Hộp", ap.case, ap.charging_case),
+                    ];
+                    let total_w = POPUP_WIDTH_DIP - 48.0;
+                    let gap = 6.0;
+                    let pw = (total_w - gap * 2.0) / 3.0;
+                    for (i, (label, pct, chg)) in pills.iter().enumerate() {
+                        let pl = 24.0 + i as f32 * (pw + gap);
+                        let pr = pl + pw;
+                        let p_rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: pl,
+                                top: ap_y,
+                                right: pr,
+                                bottom: ap_y + 20.0,
+                            },
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        };
+                        let bg = if *chg { &br_green_soft } else { &br_track };
+                        rt.FillRoundedRectangle(&p_rr, bg);
+                        let txt = match pct {
+                            Some(v) if *chg => format!("{label} ⚡{v}%"),
+                            Some(v) => format!("{label} {v}%"),
+                            None => format!("{label} --"),
+                        };
+                        draw_text(
+                            &txt,
+                            &self.fmt_tiny,
+                            p_rr.rect,
+                            if *chg {
+                                &br_green
+                            } else if pct.is_some() {
+                                &br_text
+                            } else {
+                                &br_muted
+                            },
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
                         );
                     }
                 }
@@ -1199,12 +1281,22 @@ impl PopupInner {
                             radiusX: 6.0,
                             radiusY: 6.0,
                         };
-                        rt.FillRoundedRectangle(&rr, if hovered { &br_hover } else { &br_pill });
+                        let bg = if hit.active {
+                            &br_accent_soft
+                        } else if hovered {
+                            &br_hover
+                        } else {
+                            &br_pill
+                        };
+                        rt.FillRoundedRectangle(&rr, bg);
+                        if hit.active {
+                            rt.DrawRoundedRectangle(&rr, &br_accent_border, 1.0, None);
+                        }
                         draw_text(
                             &hit.label,
                             &self.fmt_tiny,
                             rr.rect,
-                            &br_text,
+                            if hit.active { &br_accent } else { &br_text },
                             DWRITE_TEXT_ALIGNMENT_CENTER,
                         );
                     }
@@ -1637,6 +1729,7 @@ mod tests {
                         current: 1600,
                         presets: vec![800, 1600, 3200],
                     }),
+                    airpods: None,
                     is_bluetooth: false,
                 },
                 BatteryDevice {
@@ -1646,6 +1739,7 @@ mod tests {
                     percent: Some(62),
                     power: PowerState::Discharging,
                     dpi: None,
+                    airpods: None,
                     is_bluetooth: false,
                 },
             ],
@@ -1769,6 +1863,7 @@ mod tests {
                         current: 1600,
                         presets: vec![800, 1600, 3200],
                     }),
+                    airpods: None,
                     is_bluetooth: false,
                 },
                 BatteryDevice {
@@ -1778,6 +1873,7 @@ mod tests {
                     percent: Some(62),
                     power: PowerState::Discharging,
                     dpi: None,
+                    airpods: None,
                     is_bluetooth: false,
                 },
                 BatteryDevice {
@@ -1787,6 +1883,7 @@ mod tests {
                     percent: Some(80),
                     power: PowerState::Discharging,
                     dpi: None,
+                    airpods: None,
                     is_bluetooth: true,
                 },
                 BatteryDevice {
@@ -1796,6 +1893,7 @@ mod tests {
                     percent: Some(50),
                     power: PowerState::Discharging,
                     dpi: None,
+                    airpods: None,
                     is_bluetooth: true,
                 },
             ],
@@ -1910,6 +2008,7 @@ mod tests {
                     percent: Some(94),
                     power: PowerState::Discharging,
                     dpi: None,
+                    airpods: None,
                     is_bluetooth: false,
                 },
                 BatteryDevice {
@@ -1919,6 +2018,7 @@ mod tests {
                     percent: Some(32),
                     power: PowerState::Sleep,
                     dpi: None,
+                    airpods: None,
                     is_bluetooth: false,
                 },
             ],
@@ -1934,5 +2034,51 @@ mod tests {
             })
             .collect();
         assert_eq!(pin_ids, vec!["g703", "monsgeek-m1w"]);
+    }
+
+    #[test]
+    fn airpods_card_renders_lr_case_row_and_connect_button_when_disconnected() {
+        let snap = AppSnapshot {
+            bt_enabled: true,
+            devices: vec![BatteryDevice {
+                id: "bt-441B8838BE24".into(),
+                name: "AirPods 3".into(),
+                kind: DeviceKind::Audio,
+                percent: Some(80),
+                power: PowerState::Sleep,
+                dpi: None,
+                airpods: Some(cuagear_core::model::AirPodsBattery {
+                    left: Some(90),
+                    right: Some(80),
+                    case: Some(50),
+                    charging_left: false,
+                    charging_right: false,
+                    charging_case: true,
+                }),
+                is_bluetooth: true,
+            }],
+            bt_devices: vec![BluetoothDevice {
+                id: "bt-441B8838BE24".into(),
+                name: "AirPods - Find My".into(),
+                address: 0x441B8838BE24,
+                connected: false,
+                battery_pct: None,
+            }],
+            ..Default::default()
+        };
+        let layout = compute_layout(&snap, POPUP_WIDTH_DIP);
+        assert!(layout.device_rows[0].airpods_row_y.is_some());
+        let connect_btn = layout.hits.iter().find(|h| {
+            matches!(
+                h.action,
+                PopupAction::ToggleBtDevice {
+                    address: 0x441B8838BE24,
+                    connect: true,
+                    ..
+                }
+            )
+        });
+        assert!(connect_btn.is_some());
+        assert_eq!(connect_btn.unwrap().label, "Kết nối");
     }
 }

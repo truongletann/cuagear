@@ -6,6 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 use cuagear_core::alerts::{AlertEngine, AlertEvent};
 use cuagear_core::config::{self, Config, UiState};
 use cuagear_core::model::{AudioEndpoint, BatteryDevice, BluetoothDevice, DeviceKind, PowerState};
+use cuagear_core::protocol::apple_ble::{self, AirPodsReading};
 use cuagear_core::tray_summary::{self, TraySummary};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
@@ -48,6 +49,7 @@ impl Default for AppSnapshot {
 pub enum WorkerCmd {
     RefreshNow,
     RefreshAudioOnly,
+    AirPodsBleReading(AirPodsReading),
     SetG703Dpi(u16),
     SetBtRadio(bool),
     ToggleBtDevice {
@@ -156,6 +158,7 @@ impl AppController {
         let hwnd_raw = hwnd.0 as isize;
         let ctrl_bg = Arc::clone(&controller);
         let tx_audio = tx.clone();
+        let tx_ble = tx.clone();
         let tx_bt = tx.clone();
 
         std::thread::spawn(move || {
@@ -171,6 +174,16 @@ impl AppController {
             let mut hfp_fail_streak = 0u32;
             let mut alert_engine = AlertEngine::new();
             let mut cached_pct: HashMap<String, u8> = HashMap::new();
+            let mut last_airpods: Option<(AirPodsReading, Instant)> = None;
+
+            let _ble_watcher = bluetooth::start_airpods_ble_watcher(
+                Arc::new(move |reading| {
+                    let _ = tx_ble.send(WorkerCmd::AirPodsBleReading(reading));
+                }),
+                base_cfg.airpods_min_rssi,
+                debug,
+            )
+            .ok();
 
             run_full_refresh(
                 &ctrl_bg,
@@ -182,6 +195,7 @@ impl AppController {
                 &mut hfp_fail_streak,
                 &mut alert_engine,
                 &mut cached_pct,
+                &last_airpods,
                 debug,
             );
             let mut next_full_poll = Instant::now()
@@ -205,6 +219,7 @@ impl AppController {
                             &mut hfp_fail_streak,
                             &mut alert_engine,
                             &mut cached_pct,
+                            &last_airpods,
                             debug,
                         );
                         next_full_poll = Instant::now()
@@ -212,6 +227,23 @@ impl AppController {
                                 effective_config(&base_cfg, &ui_state, hfp_paused_for_session)
                                     .poll_interval_secs,
                             );
+                    }
+                    Ok(WorkerCmd::AirPodsBleReading(reading)) => {
+                        let changed = last_airpods
+                            .as_ref()
+                            .is_none_or(|(prev, _)| prev.battery != reading.battery);
+                        last_airpods = Some((reading, Instant::now()));
+                        if changed {
+                            apply_airpods_update(
+                                &ctrl_bg,
+                                hwnd_raw,
+                                &base_cfg,
+                                &ui_state,
+                                hfp_paused_for_session,
+                                &mut alert_engine,
+                                &last_airpods,
+                            );
+                        }
                     }
                     Ok(WorkerCmd::RefreshAudioOnly) => {
                         refresh_audio_and_hfp(
@@ -240,6 +272,7 @@ impl AppController {
                             &mut hfp_fail_streak,
                             &mut alert_engine,
                             &mut cached_pct,
+                            &last_airpods,
                             debug,
                         );
                         next_full_poll = Instant::now()
@@ -265,6 +298,7 @@ impl AppController {
                             &mut hfp_fail_streak,
                             &mut alert_engine,
                             &mut cached_pct,
+                            &last_airpods,
                             debug,
                         );
                         next_full_poll = Instant::now()
@@ -540,6 +574,100 @@ fn refresh_audio_and_hfp(
     post_ui(hwnd_raw, WM_APP_REFRESH);
 }
 
+fn fresh_airpods(last_airpods: &Option<(AirPodsReading, Instant)>) -> Option<&AirPodsReading> {
+    let (r, ts) = last_airpods.as_ref()?;
+    (ts.elapsed() < Duration::from_secs(300)).then_some(r)
+}
+
+fn is_airpods_name(name: &str) -> bool {
+    name.to_lowercase().contains("airpods")
+}
+
+fn build_bt_battery_devices(
+    bt_enabled: bool,
+    bt_devices: &[BluetoothDevice],
+    airpods_ble: Option<&AirPodsReading>,
+    cached_pct: &mut HashMap<String, u8>,
+) -> Vec<BatteryDevice> {
+    let mut out = Vec::new();
+    let mut matched_airpods_bt = false;
+
+    for bt in bt_devices {
+        if is_airpods_name(&bt.name) {
+            matched_airpods_bt = true;
+            if bt.connected || bt_enabled || airpods_ble.is_some() {
+                let display_name = airpods_ble
+                    .map(|r| r.model_name)
+                    .unwrap_or("AirPods");
+                let dev = apple_ble::to_battery_device(&bt.id, display_name, airpods_ble, bt.connected);
+                if let Some(p) = dev.percent {
+                    cached_pct.insert(dev.id.clone(), p);
+                }
+                out.push(dev);
+            }
+        } else if bt.connected {
+            if let Some(p) = bt.battery_pct {
+                cached_pct.insert(bt.id.clone(), p);
+            }
+            out.push(BatteryDevice {
+                id: bt.id.clone(),
+                name: bt.name.clone(),
+                kind: DeviceKind::Audio,
+                percent: bt.battery_pct,
+                power: PowerState::Discharging,
+                dpi: None,
+                airpods: None,
+                is_bluetooth: true,
+            });
+        }
+    }
+
+    if !matched_airpods_bt
+        && let Some(r) = airpods_ble
+    {
+        out.push(apple_ble::to_battery_device(
+            "airpods-ble",
+            r.model_name,
+            Some(r),
+            false,
+        ));
+    }
+    out
+}
+
+fn apply_airpods_update(
+    ctrl: &AppController,
+    hwnd_raw: isize,
+    base_cfg: &Config,
+    ui_state: &UiState,
+    hfp_paused_for_session: bool,
+    alert_engine: &mut AlertEngine,
+    last_airpods: &Option<(AirPodsReading, Instant)>,
+) {
+    let eff = effective_config(base_cfg, ui_state, hfp_paused_for_session);
+    let ble = fresh_airpods(last_airpods);
+    let mut new_alerts = Vec::new();
+    if let Ok(mut snap) = ctrl.snapshot.lock() {
+        snap.devices.retain(|d| !d.is_bluetooth);
+        let mut dummy = HashMap::new();
+        let bt_devs = build_bt_battery_devices(snap.bt_enabled, &snap.bt_devices, ble, &mut dummy);
+        snap.devices.extend(bt_devs);
+        snap.tray = tray_summary::summarize_for(
+            &snap.devices,
+            eff.low_battery_pct,
+            eff.tray_device.as_deref(),
+        );
+        new_alerts = alert_engine.evaluate(&snap.devices, eff.low_battery_pct);
+    }
+    post_ui(hwnd_raw, WM_APP_REFRESH);
+    if !new_alerts.is_empty() {
+        if let Ok(mut q) = ctrl.alerts.lock() {
+            q.extend(new_alerts);
+        }
+        post_ui(hwnd_raw, WM_APP_ALERT);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_full_refresh(
     ctrl: &AppController,
@@ -551,6 +679,7 @@ fn run_full_refresh(
     hfp_fail_streak: &mut u32,
     alert_engine: &mut AlertEngine,
     cached_pct: &mut HashMap<String, u8>,
+    last_airpods: &Option<(AirPodsReading, Instant)>,
     debug: bool,
 ) {
     maybe_reload_config(base_cfg, cfg_mtime);
@@ -577,22 +706,13 @@ fn run_full_refresh(
 
     let bt_enabled = bluetooth::radio_enabled().unwrap_or(false);
     let bt_devices = bluetooth::list_paired_devices();
-    for bt in &bt_devices {
-        if bt.connected {
-            if let Some(p) = bt.battery_pct {
-                cached_pct.insert(bt.id.clone(), p);
-            }
-            devices.push(BatteryDevice {
-                id: bt.id.clone(),
-                name: bt.name.clone(),
-                kind: DeviceKind::Audio,
-                percent: bt.battery_pct,
-                power: PowerState::Discharging,
-                dpi: None,
-                is_bluetooth: true,
-            });
-        }
-    }
+    let ble = fresh_airpods(last_airpods);
+    devices.extend(build_bt_battery_devices(
+        bt_enabled,
+        &bt_devices,
+        ble,
+        cached_pct,
+    ));
 
     let mut eps = audio::list_endpoints().unwrap_or_default();
     if enforce_hfp(&eff, &eps, hfp_fail_streak, debug) {

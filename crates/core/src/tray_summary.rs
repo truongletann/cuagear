@@ -105,7 +105,29 @@ fn format_tooltip(devices: &[BatteryDevice], pinned_device_id: Option<&str>) -> 
         } else {
             ""
         };
-        lines.push(format!("{}: {pct}{suffix}{pin}", d.name));
+        let dev_line = if let Some(ref ap) = d.airpods {
+            let fmt_part = |label: &str, pct: Option<u8>, chg: bool| -> Option<String> {
+                let p = pct?;
+                let bolt = if chg { "⚡" } else { "" };
+                Some(format!("{label} {bolt}{p}%"))
+            };
+            let parts: Vec<String> = [
+                fmt_part("L", ap.left, ap.charging_left),
+                fmt_part("R", ap.right, ap.charging_right),
+                fmt_part("Hộp", ap.case, ap.charging_case),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if parts.is_empty() {
+                format!("{}: {pct}{suffix}{pin}", d.name)
+            } else {
+                format!("{}: {}{pin}", d.name, parts.join(" · "))
+            }
+        } else {
+            format!("{}: {pct}{suffix}{pin}", d.name)
+        };
+        lines.push(dev_line);
     }
     let full = lines.join("\n");
     truncate_utf16(&full, 127)
@@ -138,6 +160,7 @@ mod tests {
             percent: pct,
             power,
             dpi: None,
+            airpods: None,
             is_bluetooth: false,
         }
     }

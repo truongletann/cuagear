@@ -446,6 +446,7 @@ fn query_g703_on_pid(
             percent: Some(b.percent),
             power: b.power,
             dpi,
+            airpods: None,
             is_bluetooth: false,
         }),
         None => Some(BatteryDevice {
@@ -455,6 +456,7 @@ fn query_g703_on_pid(
             percent: cached_pct,
             power: PowerState::Sleep,
             dpi,
+            airpods: None,
             is_bluetooth: false,
         }),
     }

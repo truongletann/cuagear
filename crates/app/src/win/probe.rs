@@ -14,6 +14,21 @@ pub fn run_probe() -> Result<(), String> {
             dev.name, dev.address, dev.connected, dev.battery_pct
         );
     }
+    println!("  Quét BLE Apple Continuity (tối đa 3s)...");
+    match bluetooth::probe_airpods_ble(3) {
+        Some(r) => println!(
+            "  BLE AirPods: {} rssi={}dBm L={:?}(chg={}) R={:?}(chg={}) Case={:?}(chg={})",
+            r.model_name,
+            r.rssi,
+            r.battery.left,
+            r.battery.charging_left,
+            r.battery.right,
+            r.battery.charging_right,
+            r.battery.case,
+            r.battery.charging_case
+        ),
+        None => println!("  BLE AirPods: (chưa bắt được gói 0x004C trong 3s — thử mở nắp hộp hoặc đeo tai nghe)"),
+    }
 
     println!("\n=== Audio Endpoints ===");
     match audio::list_endpoints() {

@@ -22,6 +22,16 @@ pub struct DpiState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AirPodsBattery {
+    pub left: Option<u8>,
+    pub right: Option<u8>,
+    pub case: Option<u8>,
+    pub charging_left: bool,
+    pub charging_right: bool,
+    pub charging_case: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatteryDevice {
     pub id: String,
     pub name: String,
@@ -29,6 +39,7 @@ pub struct BatteryDevice {
     pub percent: Option<u8>,
     pub power: PowerState,
     pub dpi: Option<DpiState>,
+    pub airpods: Option<AirPodsBattery>,
     pub is_bluetooth: bool,
 }
 

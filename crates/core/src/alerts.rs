@@ -96,6 +96,7 @@ mod tests {
             percent: Some(pct),
             power,
             dpi: None,
+            airpods: None,
             is_bluetooth: false,
         }
     }

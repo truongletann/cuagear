@@ -44,7 +44,10 @@ windows = { version = "0.61", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Networking_WinHttp",
     "Devices_Radios",
+    "Devices_Bluetooth_Advertisement",
+    "Foundation",
     "Foundation_Collections",
+    "Storage_Streams",
 ] }
 
 [build-dependencies]
