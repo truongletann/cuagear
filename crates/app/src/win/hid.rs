@@ -622,7 +622,24 @@ pub fn set_g703_led(
             continue;
         };
 
-        // Bật kiểm soát LED phần mềm (best-effort) rồi áp dụng cho cả 2 vùng: 0 = con lăn, 1 = logo G.
+        // Chuyển 0x8100 (Onboard Profiles) sang Host Mode (0x02) — không ghi đè EEPROM onboard,
+        // giúp G703 HERO chấp nhận lệnh đổi màu LED trực tiếp qua 0x8071 (giống G HUB / OpenRGB).
+        if let Some(ob_resp) = hidpp_exchange(
+            h_short.0,
+            Some(h_long.0),
+            hidpp::build_get_feature_index(dev_idx, hidpp::FEAT_ONBOARD_PROFILES),
+            160,
+        ) && let Some(ob_idx) = hidpp::parse_feature_index(&ob_resp)
+        {
+            let _ = hidpp_exchange(
+                h_short.0,
+                Some(h_long.0),
+                hidpp::build_onboard_set_mode(dev_idx, ob_idx, true),
+                160,
+            );
+        }
+
+        // Bật kiểm soát LED phần mềm trên 0x8071 rồi áp dụng cho cả 2 vùng: 0 = con lăn, 1 = logo G.
         let _ = hidpp_exchange(
             h_short.0,
             Some(h_long.0),

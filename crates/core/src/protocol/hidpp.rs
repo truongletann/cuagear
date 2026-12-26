@@ -11,6 +11,7 @@ pub const FEAT_BATTERY_STATUS: u16 = 0x1000;
 pub const FEAT_BATTERY_VOLTAGE: u16 = 0x1001;
 pub const FEAT_ADJUSTABLE_DPI: u16 = 0x2201;
 pub const FEAT_RGB_EFFECTS: u16 = 0x8071;
+pub const FEAT_ONBOARD_PROFILES: u16 = 0x8100;
 pub const SW_ID: u8 = 0x0A;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +71,7 @@ pub fn build_rgb_0x8071_set_zone(
             p[2] = r;
             p[3] = g;
             p[4] = b;
+            p[5] = 0x02;
             p[12] = 0x01;
         }
         G703LedMode::Breathing(r, g, b) => {
@@ -105,14 +107,24 @@ pub fn build_rgb_0x8071_set_zone(
     build_long_request(dev_idx, feat_idx, 0x01, p)
 }
 
-/// Tạo gói `0x8071` func 0x05 giữ quyền điều khiển LED phần mềm (`[0x01, 0x03, 0x05]`) hoặc nhả về onboard (`[0x01, 0x00, 0x00]`).
+/// Tạo gói `0x8100` (`Onboard Profiles`, func 0x01 `setMode`): `0x02` = Host Mode (cho phép chỉnh LED live qua 0x8071), `0x01` = Onboard Mode.
+pub fn build_onboard_set_mode(dev_idx: u8, feat_idx: u8, host_mode: bool) -> [u8; 7] {
+    build_short_request(
+        dev_idx,
+        feat_idx,
+        0x01,
+        [if host_mode { 0x02 } else { 0x01 }, 0x00, 0x00],
+    )
+}
+
+/// Tạo gói `0x8071` func 0x08 bật/tắt quyền điều khiển LED phần mềm (SW control = 1).
 pub fn build_rgb_0x8071_sw_control(dev_idx: u8, feat_idx: u8, sw_on: bool) -> [u8; 7] {
-    let params = if sw_on {
-        [0x01, 0x03, 0x05]
-    } else {
-        [0x01, 0x00, 0x00]
-    };
-    build_short_request(dev_idx, feat_idx, 0x05, params)
+    build_short_request(
+        dev_idx,
+        feat_idx,
+        0x08,
+        [0x01, if sw_on { 0x01 } else { 0x00 }, 0x00],
+    )
 }
 
 pub fn build_get_feature_index(dev_idx: u8, feature_id: u16) -> [u8; 7] {
@@ -364,7 +376,11 @@ mod tests {
         );
         assert_eq!(
             build_rgb_0x8071_sw_control(0x01, 0x07, true),
-            [0x10, 0x01, 0x07, 0x5A, 0x01, 0x03, 0x05]
+            [0x10, 0x01, 0x07, 0x8A, 0x01, 0x01, 0x00]
+        );
+        assert_eq!(
+            build_onboard_set_mode(0x01, 0x08, true),
+            [0x10, 0x01, 0x08, 0x1A, 0x02, 0x00, 0x00]
         );
     }
 
