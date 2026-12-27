@@ -317,6 +317,14 @@ pub fn run_update(check_only: bool) -> Result<UpdateOutcome, String> {
     Ok(UpdateOutcome::Updated(tag.to_string()))
 }
 
+/// Dọn file `cuagear.exe.old` còn sót lại sau lần tự cập nhật trước.
+pub fn cleanup_old_exe() {
+    if let Ok(cur_exe) = std::env::current_exe() {
+        let old_exe = cur_exe.with_extension("exe.old");
+        let _ = std::fs::remove_file(old_exe);
+    }
+}
+
 pub fn open_or_create_config() -> Result<(), String> {
     let dir = config_dir().ok_or_else(|| "thiếu APPDATA".to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;

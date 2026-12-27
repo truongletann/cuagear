@@ -26,17 +26,20 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, DBT_DEVNODES_CHANGED,
-    DBT_DEVTYP_DEVICEINTERFACE, DEV_BROADCAST_DEVICEINTERFACE_W, DEVICE_NOTIFY_WINDOW_HANDLE,
-    DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA, GetMessageW,
-    GetWindowLongPtrW, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterDeviceNotificationW, RegisterWindowMessageW, SetWindowLongPtrW, TranslateMessage,
-    UnregisterDeviceNotification, WM_CLOSE, WM_COMMAND, WM_DEVICECHANGE, WM_ENDSESSION, WM_INPUT,
-    WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+    ChangeWindowMessageFilterEx, CreateWindowExW, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE,
+    DBT_DEVNODES_CHANGED, DBT_DEVTYP_DEVICEINTERFACE, DEV_BROADCAST_DEVICEINTERFACE_W,
+    DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
+    GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, KillTimer, MSG, MSGFLT_ALLOW,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterDeviceNotificationW, RegisterWindowMessageW, SetTimer, SetWindowLongPtrW,
+    TranslateMessage, UnregisterDeviceNotification, WM_CLOSE, WM_COMMAND, WM_DEVICECHANGE,
+    WM_ENDSESSION, WM_INPUT, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 use windows::core::PCWSTR;
 
 const MAIN_CLASS: &str = "CuagearMainHostWnd";
+const TRAY_RETRY_TIMER_ID: usize = 1;
+const TRAY_RETRY_MS: u32 = 1500;
 
 fn log_event(msg: &str) {
     let Some(dir) = state::config_dir() else {
@@ -164,6 +167,7 @@ fn run_tray_app(debug: bool) -> Result<(), String> {
         }
     };
 
+    setup::cleanup_old_exe();
     let _com = ComGuard::sta();
     let cls = wide(MAIN_CLASS);
     // SAFETY: Đăng ký và tạo cửa sổ host ẩn nhận thông điệp tray, hotplug và raw input.
@@ -199,8 +203,21 @@ fn run_tray_app(debug: bool) -> Result<(), String> {
     let popup = PopupWindow::create(Arc::clone(&controller))?;
     let osd = CapsOsd::create()?;
     let tb_name = wide("TaskbarCreated");
-    // SAFETY: Đăng ký thông điệp chuẩn của Explorer để tự khôi phục tray icon nếu taskbar khởi động lại.
-    let taskbar_created_msg = unsafe { RegisterWindowMessageW(PCWSTR(tb_name.as_ptr())) };
+    // SAFETY: Đăng ký thông điệp chuẩn của Explorer và mở lọc UIPI (phòng khi chạy quyền cao hơn Explorer).
+    let taskbar_created_msg = unsafe {
+        let m = RegisterWindowMessageW(PCWSTR(tb_name.as_ptr()));
+        if m != 0 {
+            let _ = ChangeWindowMessageFilterEx(hwnd, m, MSGFLT_ALLOW, None);
+        }
+        m
+    };
+    if !tray.is_registered() {
+        log_event("tray NIM_ADD deferred at startup -> arming retry timer");
+        // SAFETY: Hẹn thử lại gắn icon mỗi 1.5s cho tới khi Explorer dựng xong taskbar.
+        unsafe {
+            SetTimer(Some(hwnd), TRAY_RETRY_TIMER_ID, TRAY_RETRY_MS, None);
+        }
+    }
     log_event(&format!("started v{} (debug={debug})", env!("CARGO_PKG_VERSION")));
 
     let host = Box::new(RefCell::new(HostState {
@@ -447,6 +464,38 @@ unsafe extern "system" fn host_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_TIMER => {
+            if wparam.0 == TRAY_RETRY_TIMER_ID
+                && let Ok(mut host) = cell.try_borrow_mut()
+            {
+                let done = if host.tray.is_registered() {
+                    true
+                } else {
+                    let snap = host.controller.snapshot();
+                    host.tray.recreate(&snap.tray)
+                };
+                if done {
+                    // SAFETY: Đã gắn được tray icon nên hủy timer retry.
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TRAY_RETRY_TIMER_ID);
+                    }
+                    log_event("tray icon registered on retry");
+                }
+            }
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST => {
+            let ev = wparam.0 as u32;
+            if matches!(ev, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND)
+                && let Ok(host) = cell.try_borrow()
+            {
+                if host.debug {
+                    eprintln!("[power] WM_POWERBROADCAST (0x{ev:04X}) -> RefreshNow");
+                }
+                host.controller.send(WorkerCmd::RefreshNow);
+            }
+            LRESULT(0)
+        }
         WM_CLOSE => {
             log_event("ignored WM_CLOSE on hidden host window");
             LRESULT(0)
@@ -466,7 +515,12 @@ unsafe extern "system" fn host_wnd_proc(
             {
                 log_event("TaskbarCreated received -> recreating tray icon");
                 let snap = host.controller.snapshot();
-                host.tray.recreate(&snap.tray);
+                if host.tray.recreate(&snap.tray) {
+                    // SAFETY: Đã gắn được tray icon nên hủy timer retry nếu còn.
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TRAY_RETRY_TIMER_ID);
+                    }
+                }
                 return LRESULT(0);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }

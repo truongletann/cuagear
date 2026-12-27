@@ -266,6 +266,8 @@ unsafe fn draw_badge_d2d(
 pub struct TrayIcon {
     hwnd: HWND,
     hicon: HICON,
+    registered: bool,
+    last_summary: Option<TraySummary>,
 }
 
 impl TrayIcon {
@@ -281,39 +283,29 @@ impl TrayIcon {
             ..Default::default()
         };
         copy_wide_fixed(&mut nid.szTip, &initial.tooltip);
-        // SAFETY: nid.cbSize và hWnd hợp lệ.
-        if unsafe { !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() } {
-            // SAFETY: Hủy icon nếu thêm tray thất bại.
-            unsafe {
-                let _ = DestroyIcon(hicon);
-            }
-            return Err("Shell_NotifyIconW(NIM_ADD) thất bại".into());
-        }
-        Ok(Self { hwnd, hicon })
+        // SAFETY: nid.cbSize và hWnd hợp lệ; nếu taskbar chưa dựng xong lúc đăng nhập, giữ app sống để retry.
+        let registered = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
+        let last_summary = registered.then(|| initial.clone());
+        Ok(Self {
+            hwnd,
+            hicon,
+            registered,
+            last_summary,
+        })
+    }
+
+    pub fn is_registered(&self) -> bool {
+        self.registered
     }
 
     pub fn update(&mut self, summary: &TraySummary) {
-        let Ok(new_icon) = render_badge_icon(summary) else {
+        if !self.registered {
+            self.recreate(summary);
             return;
-        };
-        let mut nid = NOTIFYICONDATAW {
-            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: self.hwnd,
-            uID: TRAY_ID,
-            uFlags: NIF_ICON | NIF_TIP,
-            hIcon: new_icon,
-            ..Default::default()
-        };
-        copy_wide_fixed(&mut nid.szTip, &summary.tooltip);
-        // SAFETY: Cập nhật icon + tooltip cho tray icon đã đăng ký.
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
-            let _ = DestroyIcon(self.hicon);
         }
-        self.hicon = new_icon;
-    }
-
-    pub fn recreate(&mut self, summary: &TraySummary) {
+        if self.last_summary.as_ref() == Some(summary) {
+            return;
+        }
         let Ok(new_icon) = render_badge_icon(summary) else {
             return;
         };
@@ -327,12 +319,42 @@ impl TrayIcon {
             ..Default::default()
         };
         copy_wide_fixed(&mut nid.szTip, &summary.tooltip);
-        // SAFETY: Đăng ký lại tray icon sau khi Explorer/Taskbar khởi động lại.
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        // SAFETY: Cập nhật icon + tooltip; nếu icon bị mất do Explorer restart thì tự NIM_ADD lại.
+        let ok = unsafe {
+            let modified = Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool()
+                || Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
             let _ = DestroyIcon(self.hicon);
-        }
+            modified
+        };
         self.hicon = new_icon;
+        self.registered = ok;
+        self.last_summary = ok.then(|| summary.clone());
+    }
+
+    pub fn recreate(&mut self, summary: &TraySummary) -> bool {
+        let Ok(new_icon) = render_badge_icon(summary) else {
+            return false;
+        };
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: TRAY_ID,
+            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+            uCallbackMessage: WM_TRAY_ICON,
+            hIcon: new_icon,
+            ..Default::default()
+        };
+        copy_wide_fixed(&mut nid.szTip, &summary.tooltip);
+        // SAFETY: Đăng ký lại tray icon khi taskbar sẵn sàng hoặc Explorer khởi động lại.
+        let added = unsafe {
+            let ok = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+            let _ = DestroyIcon(self.hicon);
+            ok
+        };
+        self.hicon = new_icon;
+        self.registered = added;
+        self.last_summary = added.then(|| summary.clone());
+        added
     }
 
     pub fn show_alert(&self, event: &AlertEvent) {
@@ -483,9 +505,11 @@ impl Drop for TrayIcon {
             uID: TRAY_ID,
             ..Default::default()
         };
-        // SAFETY: Gỡ icon khỏi tray và giải phóng HICON khi thoát.
+        // SAFETY: Gỡ icon khỏi tray (nếu đã gắn) và giải phóng HICON khi thoát.
         unsafe {
-            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            if self.registered {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
             let _ = DestroyIcon(self.hicon);
         }
     }
