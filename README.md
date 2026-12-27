@@ -21,6 +21,11 @@
 
 ## Cài đặt & sử dụng
 
+### Cài nhanh (PowerShell — không cần quyền Admin)
+```powershell
+irm https://raw.githubusercontent.com/truongletann/cuagear/main/scripts/install.ps1 | iex
+```
+
 ### Build từ mã nguồn
 ```powershell
 cargo build --release -p cuagear
