@@ -1,3 +1,7 @@
+<p>
+  <img src="assets/logo.svg" alt="cuagear logo" width="64" height="64" />
+</p>
+
 # cuagear
 
 Ứng dụng khay hệ thống Windows 10/11 viết bằng Rust thuần (một file `.exe` duy nhất ~465 KB, không phụ thuộc runtime ngoài) giúp theo dõi pin ngoại vi, điều khiển Bluetooth, âm thanh nhanh và chỉnh DPI / LED chuột trực tiếp.
