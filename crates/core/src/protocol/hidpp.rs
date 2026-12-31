@@ -184,19 +184,44 @@ pub fn parse_battery_voltage(resp: &[u8]) -> Option<HidppBattery> {
     }
     let mv = u16::from_be_bytes([resp[4], resp[5]]);
     let flags = resp[6];
-    let power = if (flags & 0x20 != 0) || (flags & 0x80 != 0 && (flags & 0x07) == 1) {
+    let external_power = (flags & 0x80) != 0;
+    let charge_code = flags & 0x07;
+    // HID++ 0x1001: bit 7 (0x80) = đang cắm nguồn; charge_code 1 = sạc đầy (0x81); bit 5 (0x20) = pin cạn (critical).
+    let power = if external_power && charge_code == 1 {
         PowerState::Full
-    } else if flags & 0x80 != 0 {
+    } else if external_power {
         PowerState::Charging
     } else {
         PowerState::Discharging
     };
-    let percent = lipo_mv_to_percent(mv);
+    let percent = match power {
+        PowerState::Full => 100,
+        PowerState::Charging => lipo_charging_mv_to_percent(mv),
+        _ => lipo_mv_to_percent(mv),
+    };
     Some(HidppBattery { percent, power })
 }
 
+fn interpolate_voltage_table(mv: u16, table: &[(u16, u8)]) -> u8 {
+    if mv >= table[0].0 {
+        return table[0].1;
+    }
+    for win in table.windows(2) {
+        let (hi_v, hi_p) = win[0];
+        let (lo_v, lo_p) = win[1];
+        if mv >= lo_v {
+            let span_v = (hi_v - lo_v) as u32;
+            let span_p = (hi_p - lo_p) as u32;
+            let off = (mv - lo_v) as u32;
+            return (lo_p as u32 + (off * span_p) / span_v) as u8;
+        }
+    }
+    0
+}
+
+/// Đường cong xả Li-Po 1 cell (Solaar / Linux hid-logitech-hidpp) cho trạng thái dùng pin.
 fn lipo_mv_to_percent(mv: u16) -> u8 {
-    const TABLE: &[(u16, u8)] = &[
+    const DISCHARGING_TABLE: &[(u16, u8)] = &[
         (4186, 100),
         (4067, 90),
         (3989, 80),
@@ -209,20 +234,26 @@ fn lipo_mv_to_percent(mv: u16) -> u8 {
         (3671, 10),
         (3500, 0),
     ];
-    if mv >= TABLE[0].0 {
-        return 100;
-    }
-    for win in TABLE.windows(2) {
-        let (hi_v, hi_p) = win[0];
-        let (lo_v, lo_p) = win[1];
-        if mv >= lo_v {
-            let span_v = (hi_v - lo_v) as u32;
-            let span_p = (hi_p - lo_p) as u32;
-            let off = (mv - lo_v) as u32;
-            return (lo_p as u32 + (off * span_p) / span_v) as u8;
-        }
-    }
-    0
+    interpolate_voltage_table(mv, DISCHARGING_TABLE)
+}
+
+/// Bù sụt áp nội trở khi đang sạc dòng không đổi (CC/CV) trên G703 HERO (~+250 mV ở đầu chu kỳ sạc,
+/// giữ tối đa 99% khi `flags=0x80` để không báo đầy giả trước khi mạch sạc báo `flags=0x81`).
+fn lipo_charging_mv_to_percent(mv: u16) -> u8 {
+    const CHARGING_TABLE: &[(u16, u8)] = &[
+        (4225, 99),
+        (4212, 90),
+        (4190, 80),
+        (4155, 70),
+        (4115, 60),
+        (4075, 50),
+        (4040, 40),
+        (4010, 30),
+        (3970, 20),
+        (3920, 10),
+        (3750, 0),
+    ];
+    interpolate_voltage_table(mv, CHARGING_TABLE)
 }
 
 pub fn build_get_dpi(dev_idx: u8, feat_idx: u8) -> [u8; 7] {
@@ -322,24 +353,38 @@ mod tests {
                 power: PowerState::Full,
             })
         );
-        // 4100 mV (0x1004) + charging bit (0x80)
+        // Live G703 HERO charging capture right after plugging in at ~16%: 3965 mV (0x0F7D), flags=0x80
+        // Charging curve compensates +~250mV IR rise instead of jumping to ~77%.
+        let chg_low = parse_battery_voltage(&[0x11, 0xFF, 0x06, 0x0A, 0x0F, 0x7D, 0x80]).unwrap();
+        assert_eq!(chg_low.power, PowerState::Charging);
+        assert!((15..=22).contains(&chg_low.percent), "got {}", chg_low.percent);
+
+        // 4100 mV (0x1004) + charging bit (0x80) -> ~56% (compensated charging curve)
         let chg = parse_battery_voltage(&[0x10, 0xFF, 0x06, 0x0A, 0x10, 0x04, 0x80]).unwrap();
         assert_eq!(chg.power, PowerState::Charging);
-        assert!(chg.percent >= 80 && chg.percent <= 99);
+        assert!((50..=65).contains(&chg.percent), "got {}", chg.percent);
+
         // 3750 mV (0x0EA6), discharging
         let dis = parse_battery_voltage(&[0x10, 0x01, 0x06, 0x0A, 0x0E, 0xA6, 0x00]).unwrap();
         assert_eq!(dis.power, PowerState::Discharging);
-        assert!(dis.percent >= 20 && dis.percent <= 60);
-        // Live G703 HERO wired capture: 4225 mV (0x1081), flags=0x80 -> 100% Charging
+        assert!((20..=35).contains(&dis.percent), "got {}", dis.percent);
+
+        // Live G703 HERO wired capture near full: 4225 mV (0x1081), flags=0x80 -> capped at 99% Charging
         let live = parse_battery_voltage(&[
             0x11, 0xFF, 0x06, 0x0A, 0x10, 0x81, 0x80, 0x00,
         ])
         .unwrap();
-        assert_eq!(live.percent, 100);
+        assert_eq!(live.percent, 99);
         assert_eq!(live.power, PowerState::Charging);
-        // flags=0x81 -> Full
-        let full = parse_battery_voltage(&[0x11, 0xFF, 0x06, 0x0A, 0x10, 0x81, 0x81]).unwrap();
+
+        // flags=0x81 -> 100% Full
+        let full = parse_battery_voltage(&[0x11, 0xFF, 0x06, 0x0A, 0x10, 0x83, 0x81]).unwrap();
+        assert_eq!(full.percent, 100);
         assert_eq!(full.power, PowerState::Full);
+
+        // flags=0x20 (critical bit, no external power) -> Discharging, NOT Full
+        let crit = parse_battery_voltage(&[0x11, 0x01, 0x06, 0x0A, 0x0E, 0x20, 0x20]).unwrap();
+        assert_eq!(crit.power, PowerState::Discharging);
     }
 
     #[test]
