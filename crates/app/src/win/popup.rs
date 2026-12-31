@@ -1049,67 +1049,85 @@ impl PopupInner {
                 };
                 draw_device_icon(&rt, d.kind, 24.0, row.y + 9.0, icon_brush);
 
-                // Device name
+                // Device name + right-aligned badges (status Sạc/Đầy/Ngủ ALWAYS visible even when pinned!)
                 let name_brush = if sleeping { &br_muted } else { &br_text };
                 let right_edge = if row.has_bt_btn {
                     POPUP_WIDTH_DIP - 84.0
                 } else {
                     POPUP_WIDTH_DIP - 24.0
                 };
-                draw_text(
-                    &d.name,
-                    &self.fmt_bold,
-                    D2D_RECT_F {
-                        left: 46.0,
-                        top: row.y + 6.0,
-                        right: right_edge - 92.0,
-                        bottom: row.y + 28.0,
-                    },
-                    name_brush,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                );
 
-                // Pinned-to-tray pill badge or status pill (Đang sạc / Đầy / Ngủ)
-                let status_badge: Option<(&str, bool)> = if row.is_pinned {
-                    Some(("Ghim", true))
-                } else {
-                    match d.power {
-                        PowerState::Charging => Some(("Sạc", false)),
-                        PowerState::Full => Some(("Đầy", false)),
-                        PowerState::Sleep => Some(("Ngủ", false)),
-                        _ => None,
-                    }
+                let mut badge_cursor = right_edge - 40.0;
+                let power_badge: Option<(&str, f32, bool)> = match d.power {
+                    PowerState::Charging => Some(("⚡ Sạc", 44.0, true)),
+                    PowerState::Full => Some(("Đầy", 36.0, true)),
+                    PowerState::Sleep => Some(("Ngủ", 36.0, false)),
+                    _ => None,
                 };
-                if let Some((badge_txt, is_pin_badge)) = status_badge {
-                    let bw = 38.0;
-                    let br = right_edge - 40.0;
-                    let bl = br - bw;
+                if let Some((txt, bw, is_green)) = power_badge {
+                    let bl = badge_cursor - bw;
                     let b_rr = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: bl,
                             top: row.y + 8.5,
-                            right: br,
+                            right: badge_cursor,
                             bottom: row.y + 25.5,
                         },
                         radiusX: 8.0,
                         radiusY: 8.0,
                     };
-                    let (bg_b, fg_b) = if is_pin_badge {
-                        (&br_accent_soft, &br_accent)
-                    } else if matches!(d.power, PowerState::Charging | PowerState::Full) {
+                    let (bg_b, fg_b) = if is_green {
                         (&br_green_soft, &br_green)
                     } else {
                         (&br_pill, &br_muted)
                     };
                     rt.FillRoundedRectangle(&b_rr, bg_b);
                     draw_text(
-                        badge_txt,
+                        txt,
                         &self.fmt_tiny,
                         b_rr.rect,
                         fg_b,
                         DWRITE_TEXT_ALIGNMENT_CENTER,
                     );
+                    badge_cursor = bl - 4.0;
                 }
+
+                if row.is_pinned {
+                    let bw = 36.0;
+                    let bl = badge_cursor - bw;
+                    let b_rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: bl,
+                            top: row.y + 8.5,
+                            right: badge_cursor,
+                            bottom: row.y + 25.5,
+                        },
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    };
+                    rt.FillRoundedRectangle(&b_rr, &br_accent_soft);
+                    draw_text(
+                        "Ghim",
+                        &self.fmt_tiny,
+                        b_rr.rect,
+                        &br_accent,
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                    );
+                    badge_cursor = bl - 4.0;
+                }
+
+                draw_text(
+                    &d.name,
+                    &self.fmt_bold,
+                    D2D_RECT_F {
+                        left: 46.0,
+                        top: row.y + 6.0,
+                        right: (badge_cursor - 2.0).max(90.0),
+                        bottom: row.y + 28.0,
+                    },
+                    name_brush,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                );
 
                 // Percentage numeral
                 let pct_label = match d.percent {
@@ -1125,7 +1143,11 @@ impl PopupInner {
                         right: right_edge,
                         bottom: row.y + 28.0,
                     },
-                    name_brush,
+                    if matches!(d.power, PowerState::Charging | PowerState::Full) {
+                        &br_green
+                    } else {
+                        name_brush
+                    },
                     DWRITE_TEXT_ALIGNMENT_TRAILING,
                 );
 
