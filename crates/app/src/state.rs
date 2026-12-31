@@ -133,6 +133,52 @@ fn save_ui_state(st: &UiState) {
     let _ = std::fs::write(dir.join("state.toml"), config::serialize_ui_state(st));
 }
 
+#[derive(Debug, Default)]
+struct G703UnplugSettler {
+    prev_power: Option<PowerState>,
+    settle_until: Option<Instant>,
+}
+
+impl G703UnplugSettler {
+    /// Chặn nhảy vọt % ảo (vd 62% -> 93%) trong vài giây đầu ngay sau khi rút dây sạc G703
+    /// do điện áp bề mặt pin Li-Po chưa kịp hạ về điện áp nghỉ, và trả về `true` nếu cần đo lại sau 3s.
+    fn apply(&mut self, dev: &mut BatteryDevice, cached_pct: Option<u8>, now: Instant) -> bool {
+        let mut need_recheck = false;
+        let was_plugged = matches!(
+            self.prev_power,
+            Some(PowerState::Charging | PowerState::Full)
+        );
+        match dev.power {
+            PowerState::Charging | PowerState::Full => {
+                self.settle_until = None;
+            }
+            PowerState::Discharging => {
+                if was_plugged {
+                    self.settle_until = Some(now + Duration::from_secs(4));
+                    need_recheck = true;
+                }
+                if let Some(until) = self.settle_until {
+                    if now < until {
+                        if let (Some(prev), Some(cur)) = (cached_pct, dev.percent)
+                            && cur > prev.saturating_add(8)
+                        {
+                            dev.percent = Some(prev);
+                            need_recheck = true;
+                        }
+                    } else {
+                        self.settle_until = None;
+                    }
+                }
+            }
+            PowerState::Sleep | PowerState::Disconnected => {}
+        }
+        if !matches!(dev.power, PowerState::Sleep | PowerState::Disconnected) {
+            self.prev_power = Some(dev.power);
+        }
+        need_recheck
+    }
+}
+
 pub struct AppController {
     snapshot: Mutex<AppSnapshot>,
     alerts: Mutex<Vec<AlertEvent>>,
@@ -180,6 +226,7 @@ impl AppController {
             let mut last_airpods: Option<(AirPodsReading, Instant)> = None;
             let mut last_applied_g703_led: Option<G703LedMode> = None;
             let mut g703_was_sleeping = true;
+            let mut g703_settler = G703UnplugSettler::default();
 
             let _ble_watcher = bluetooth::start_airpods_ble_watcher(
                 Arc::new(move |reading| {
@@ -190,7 +237,7 @@ impl AppController {
             )
             .ok();
 
-            run_full_refresh(
+            let quick = run_full_refresh(
                 &ctrl_bg,
                 hwnd_raw,
                 &mut base_cfg,
@@ -203,20 +250,25 @@ impl AppController {
                 &last_airpods,
                 &mut last_applied_g703_led,
                 &mut g703_was_sleeping,
+                &mut g703_settler,
                 debug,
             );
             let mut next_full_poll = Instant::now()
-                + Duration::from_secs(
-                    effective_config(&base_cfg, &ui_state, hfp_paused_for_session)
-                        .poll_interval_secs,
-                );
+                + if quick {
+                    Duration::from_secs(3)
+                } else {
+                    Duration::from_secs(
+                        effective_config(&base_cfg, &ui_state, hfp_paused_for_session)
+                            .poll_interval_secs,
+                    )
+                };
 
             loop {
                 let wait = next_full_poll.saturating_duration_since(Instant::now());
                 match rx.recv_timeout(wait) {
                     Ok(WorkerCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) | Ok(WorkerCmd::RefreshNow) => {
-                        run_full_refresh(
+                        let quick = run_full_refresh(
                             &ctrl_bg,
                             hwnd_raw,
                             &mut base_cfg,
@@ -229,13 +281,18 @@ impl AppController {
                             &last_airpods,
                             &mut last_applied_g703_led,
                             &mut g703_was_sleeping,
+                            &mut g703_settler,
                             debug,
                         );
                         next_full_poll = Instant::now()
-                            + Duration::from_secs(
-                                effective_config(&base_cfg, &ui_state, hfp_paused_for_session)
-                                    .poll_interval_secs,
-                            );
+                            + if quick {
+                                Duration::from_secs(3)
+                            } else {
+                                Duration::from_secs(
+                                    effective_config(&base_cfg, &ui_state, hfp_paused_for_session)
+                                        .poll_interval_secs,
+                                )
+                            };
                     }
                     Ok(WorkerCmd::AirPodsBleReading(reading)) => {
                         let changed = last_airpods
@@ -284,6 +341,7 @@ impl AppController {
                             &last_airpods,
                             &mut last_applied_g703_led,
                             &mut g703_was_sleeping,
+                            &mut g703_settler,
                             debug,
                         );
                         next_full_poll = Instant::now()
@@ -336,6 +394,7 @@ impl AppController {
                             &last_airpods,
                             &mut last_applied_g703_led,
                             &mut g703_was_sleeping,
+                            &mut g703_settler,
                             debug,
                         );
                         next_full_poll = Instant::now()
@@ -719,17 +778,21 @@ fn run_full_refresh(
     last_airpods: &Option<(AirPodsReading, Instant)>,
     last_applied_g703_led: &mut Option<G703LedMode>,
     g703_was_sleeping: &mut bool,
+    g703_settler: &mut G703UnplugSettler,
     debug: bool,
-) {
+) -> bool {
     maybe_reload_config(base_cfg, cfg_mtime);
     let eff = effective_config(base_cfg, ui_state, hfp_paused_for_session);
 
+    let mut need_quick_recheck = false;
     let mut devices = Vec::new();
-    if let Some(g703) = hid::poll_g703(
+    if let Some(mut g703) = hid::poll_g703(
         &eff.g703_dpi_presets,
         cached_pct.get("g703").copied(),
         debug,
     ) {
+        need_quick_recheck =
+            g703_settler.apply(&mut g703, cached_pct.get("g703").copied(), Instant::now());
         if let Some(p) = g703.percent {
             cached_pct.insert(g703.id.clone(), p);
         }
@@ -808,6 +871,7 @@ fn run_full_refresh(
         }
         post_ui(hwnd_raw, WM_APP_ALERT);
     }
+    need_quick_recheck
 }
 
 #[cfg(test)]
@@ -862,5 +926,33 @@ mod tests {
         apply_manual_mic_choice(&mut st, &mut paused, &usb_ep);
         assert!(!paused);
         assert_eq!(st.preferred_mic.as_deref(), Some("Microphone (Desk USB)"));
+    }
+
+    #[test]
+    fn g703_unplug_settler_clamps_phantom_spike_and_requests_recheck() {
+        let mut settler = G703UnplugSettler::default();
+        let t0 = Instant::now();
+        let mut dev = BatteryDevice {
+            id: "g703".into(),
+            name: "G703 LIGHTSPEED".into(),
+            kind: DeviceKind::Mouse,
+            percent: Some(62),
+            power: PowerState::Charging,
+            dpi: None,
+            airpods: None,
+            is_bluetooth: false,
+        };
+        assert!(!settler.apply(&mut dev, Some(62), t0));
+
+        // Ngay lúc rút cáp (0.1s sau): điện áp bề mặt còn cao nên báo ảo 93% -> giữ 62% và hẹn đo lại
+        dev.power = PowerState::Discharging;
+        dev.percent = Some(93);
+        assert!(settler.apply(&mut dev, Some(62), t0 + Duration::from_millis(100)));
+        assert_eq!(dev.percent, Some(62));
+
+        // Sau 5s điện áp đã ổn định về 63% -> nhận đúng 63%
+        dev.percent = Some(63);
+        assert!(!settler.apply(&mut dev, Some(62), t0 + Duration::from_secs(5)));
+        assert_eq!(dev.percent, Some(63));
     }
 }

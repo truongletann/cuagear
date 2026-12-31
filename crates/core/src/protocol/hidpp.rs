@@ -237,19 +237,19 @@ fn lipo_mv_to_percent(mv: u16) -> u8 {
     interpolate_voltage_table(mv, DISCHARGING_TABLE)
 }
 
-/// Bù sụt áp nội trở khi đang sạc dòng không đổi (CC/CV) trên G703 HERO (~+250 mV ở đầu chu kỳ sạc,
-/// giữ tối đa 99% khi `flags=0x80` để không báo đầy giả trước khi mạch sạc báo `flags=0x81`).
+/// Bù sụt áp nội trở khi đang sạc dòng không đổi (CC/CV) trên G703 HERO
+/// (hiệu chỉnh thực tế: 3965 mV ≈ 19%, 4091 mV ≈ 62–63%, 4225 mV = 99% trước khi `flags=0x81` báo đầy 100%).
 fn lipo_charging_mv_to_percent(mv: u16) -> u8 {
     const CHARGING_TABLE: &[(u16, u8)] = &[
         (4225, 99),
-        (4212, 90),
-        (4190, 80),
-        (4155, 70),
-        (4115, 60),
-        (4075, 50),
-        (4040, 40),
-        (4010, 30),
-        (3970, 20),
+        (4205, 90),
+        (4170, 80),
+        (4128, 70),
+        (4082, 60),
+        (4048, 50),
+        (4022, 40),
+        (3998, 30),
+        (3968, 20),
         (3920, 10),
         (3750, 0),
     ];
@@ -357,12 +357,17 @@ mod tests {
         // Charging curve compensates +~250mV IR rise instead of jumping to ~77%.
         let chg_low = parse_battery_voltage(&[0x11, 0xFF, 0x06, 0x0A, 0x0F, 0x7D, 0x80]).unwrap();
         assert_eq!(chg_low.power, PowerState::Charging);
-        assert!((15..=22).contains(&chg_low.percent), "got {}", chg_low.percent);
+        assert!((16..=22).contains(&chg_low.percent), "got {}", chg_low.percent);
 
-        // 4100 mV (0x1004) + charging bit (0x80) -> ~56% (compensated charging curve)
+        // Live G703 HERO mid-charge capture: 4091 mV (0x0FFB) charging -> ~62% (matched 63% settled after unplug)
+        let chg_mid = parse_battery_voltage(&[0x11, 0xFF, 0x06, 0x0A, 0x0F, 0xFB, 0x80]).unwrap();
+        assert_eq!(chg_mid.power, PowerState::Charging);
+        assert!((60..=65).contains(&chg_mid.percent), "got {}", chg_mid.percent);
+
+        // 4100 mV (0x1004) + charging bit (0x80) -> ~64% (compensated charging curve)
         let chg = parse_battery_voltage(&[0x10, 0xFF, 0x06, 0x0A, 0x10, 0x04, 0x80]).unwrap();
         assert_eq!(chg.power, PowerState::Charging);
-        assert!((50..=65).contains(&chg.percent), "got {}", chg.percent);
+        assert!((60..=68).contains(&chg.percent), "got {}", chg.percent);
 
         // 3750 mV (0x0EA6), discharging
         let dis = parse_battery_voltage(&[0x10, 0x01, 0x06, 0x0A, 0x0E, 0xA6, 0x00]).unwrap();
